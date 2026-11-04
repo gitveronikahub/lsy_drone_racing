@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#very light change to commit a new version of the state controller.
 
 class StateController(Controller):
     """Plan and control local gate manoeuvres using a linear acceleration MPC."""
@@ -38,10 +37,14 @@ class StateController(Controller):
         self._horizon_steps = 12
         self._prediction_dt = 0.06
         self._max_speed = 6.5  # Per-axis velocity bound, m/s.
-        self._max_acceleration = 7.0  # Per-axis acceleration bound, m/s².
-        self._max_jerk = 60.0  # Per-axis command slew limit, m/s³.
-        self._prediction_jerk = 18.0  # Smoother future inputs over the coarser prediction grid.
-        self._gate_speed = 2.3
+        self._max_acceleration = 11.0  # Per-axis acceleration bound, m/s².
+        self._max_jerk = 120.0  # Per-axis command slew limit, m/s³.
+        self._prediction_jerk = 45.0  # Smoother future inputs over the coarser prediction grid.
+        self._gate_speed = 3.0
+        self._unseen_gate_speed = 2.2
+        self._braking_acceleration = 5.0
+        self._corner_acceleration_fraction = 0.5
+        self._command_limit = 11.0
         self._gate_sequence = np.array(obs["gate_sequence"], dtype=int, copy=True)
         self._gate_directions = np.array(obs["gate_sequence_direction"], dtype=int, copy=True)
         self.current_gate_pass_idx = int(obs["n_gates_passed"])
@@ -51,6 +54,8 @@ class StateController(Controller):
         self._previous_velocity = np.array(obs["vel"], dtype=float, copy=True)
         self._estimated_acceleration = np.zeros(3)
         self._response_time = np.array([0.11, 0.11, 0.06])
+        # Approximate gain of the nominal cf21B full-state/inner-loop response.
+        self._command_gain = 1.4
         self._disturbance = np.zeros(3)
         self._tick = 0
         self.solver_failures = 0
@@ -95,16 +100,17 @@ class StateController(Controller):
             self._free_position_matrix[3 * stage : 3 * stage + 3] = free[:3]
             self._free_velocity_matrix[3 * stage : 3 * stage + 3] = free[3:6]
         self._difference_matrix = np.eye(3 * n) - np.eye(3 * n, k=-3)
-        self._position_weights = np.tile([100.0, 100.0, 140.0], n)
+        self._position_weights = np.tile([300.0, 300.0, 400.0], n)
         p, v, d = self._position_matrix, self._velocity_matrix, self._difference_matrix
         self._hessian = 2 * (
             p.T @ (self._position_weights[:, None] * p)
-            + 4 * v.T @ v
+            + 6 * v.T @ v
             + 0.08 * np.eye(3 * n)
             + 0.2 * d.T @ d
         )
         self._jerk_steps = np.r_[
-            np.full(3, self._max_jerk * self._dt), np.full(3 * (n - 1), self._prediction_jerk * dt)
+            np.full(3, self._command_gain * self._max_jerk * self._dt),
+            np.full(3 * (n - 1), self._prediction_jerk * dt),
         ]
         # Geometry/velocity slacks allow recovery after sudden measurement updates.
         self._slack_matrix = np.repeat(np.eye(n), 3, axis=0)
@@ -138,7 +144,7 @@ class StateController(Controller):
             {"h": hessian_sparsity, "a": constraint_sparsity},
             {
                 "error_on_fail": False,
-                "osqp": {"verbose": False, "eps_abs": 1e-4, "eps_rel": 1e-4, "max_iter": 1000},
+                "osqp": {"verbose": False, "eps_abs": 1e-3, "eps_rel": 1e-3, "max_iter": 3000},
             },
         )
         self._qp_warm_start = np.zeros(4 * n)
@@ -149,6 +155,8 @@ class StateController(Controller):
 
     def _replan(self, obs: dict[str, NDArray]) -> None:
         """Plan through upcoming gates so intermediate exits are not stopping targets."""
+        # Keep the last valid clearance if a discovery temporarily blocks this route.
+        previous_exit = getattr(self, "_exit_distance", 0.20)
         self._path = np.asarray(obs["pos"], dtype=float)[None, :]
         self._gate_windows = []
         self._exit_distance = 0.0
@@ -159,25 +167,31 @@ class StateController(Controller):
             self._target_pass, min(self._target_pass + 3, len(self._gate_sequence))
         ):
             gate_id = self._gate_sequence[pass_idx]
-            route, exit_distance = self._planner.gate_path(
-                self._path[-1], gate_id, self._gate_directions[pass_idx]
-            )
+            if pass_idx == self._target_pass and int(obs["n_gates_passed"]) > pass_idx:
+                normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[pass_idx]
+                route, exit_distance = None, 0.0
+                for distance in (0.35, 0.28, 0.22, 0.18, 0.16):
+                    endpoint = self._planner.gates[gate_id] + normal * distance
+                    route = self._planner._connector(self._path[-1], endpoint)
+                    if route is not None:
+                        exit_distance = distance
+                        break
+            else:
+                route, exit_distance = self._planner.gate_path(
+                    self._path[-1], gate_id, self._gate_directions[pass_idx]
+                )
             if route is None:
                 break
             if pass_idx == self._target_pass:
                 self._exit_distance = exit_distance
-                if int(obs["n_gates_passed"]) > pass_idx:
-                    # A discovery between the crossing and exit clearance must not
-                    # send the drone back to the entry of an already passed gate.
-                    route = self._planner._connector(self._path[-1], route[-1])
-                    if route is None:
-                        break
             extension = np.linalg.norm(np.diff(route, axis=0), axis=-1).sum()
             gate_start = length + extension - exit_distance
             length += extension
             self._gate_windows.append((max(0.0, gate_start - 0.35), length))
             self._path = np.vstack((self._path, route[1:]))
         self._route_blocked = not self._gate_windows
+        if self._route_blocked:
+            self._exit_distance = previous_exit
         keep = np.r_[True, np.linalg.norm(np.diff(self._path, axis=0), axis=-1) > 1e-6]
         self._path = self._path[keep]
         self._segments = np.diff(self._path, axis=0)
@@ -195,7 +209,8 @@ class StateController(Controller):
         blend = np.minimum(0.25, 0.45 * np.minimum(self._lengths[:-1], self._lengths[1:]))
         radius = blend / np.maximum(np.tan(0.5 * np.arccos(cosine)), 1e-6)
         self._corner_speeds = np.minimum(
-            self._max_speed, np.sqrt(0.6 * self._max_acceleration * radius)
+            self._max_speed,
+            np.sqrt(self._corner_acceleration_fraction * self._max_acceleration * radius),
         )
         self._commit_exit = (
             0 < self._exit_vertex < len(self._segments)
@@ -228,7 +243,10 @@ class StateController(Controller):
         position, velocity = [], []
         self._reference_progress = []
         progress = self._route_progress
-        previous_speed = float(np.linalg.norm(obs["vel"]))
+        # Sideways motion or an unfinished reversal is not forward route progress.
+        previous_speed = max(
+            0.0, float(np.dot(obs["vel"], self._segments[segment] / self._lengths[segment]))
+        )
         for _ in range(n):
             segment = min(
                 np.searchsorted(self._cumulative, progress, side="right") - 1,
@@ -238,20 +256,40 @@ class StateController(Controller):
                 self._max_speed,
                 np.sqrt(2 * self._max_acceleration * max(0, self._cumulative[-1] - progress)),
             )
-            for entry, exit_ in self._gate_windows:
+            for index, (entry, exit_) in enumerate(self._gate_windows):
                 if progress <= exit_:
-                    speed = min(speed, np.sqrt(self._gate_speed**2 + 4 * max(0, entry - progress)))
+                    gate_id = self._gate_sequence[self._target_pass + index]
+                    gate_speed = (
+                        self._gate_speed
+                        if self._planner.gates_visited[gate_id]
+                        else self._unseen_gate_speed
+                    )
+                    speed = min(
+                        speed,
+                        np.sqrt(
+                            gate_speed**2
+                            + 2 * self._braking_acceleration * max(0, entry - progress)
+                        ),
+                    )
             for corner in range(segment + 1, len(self._segments)):
                 speed = min(
                     speed,
                     np.sqrt(
                         self._corner_speeds[corner - 1] ** 2
-                        + 4 * max(0, self._cumulative[corner] - progress)
+                        + 2
+                        * self._braking_acceleration
+                        * max(0, self._cumulative[corner] - progress)
                     ),
                 )
             # A turn's speed limit must release gradually. An instantaneous jump on
             # the outgoing segment can pull the optimizer back before it crosses.
-            speed = min(speed, previous_speed + 0.6 * self._max_acceleration * self._prediction_dt)
+            # Build altitude before requesting full horizontal acceleration after takeoff.
+            acceleration_fraction = 0.4 if obs["pos"][2] < 0.30 else 0.6
+            speed = min(
+                speed,
+                previous_speed
+                + acceleration_fraction * self._max_acceleration * self._prediction_dt,
+            )
             previous_speed = speed
             progress = min(progress + speed * self._prediction_dt, self._cumulative[-1])
             self._reference_progress.append(progress)
@@ -283,10 +321,12 @@ class StateController(Controller):
         gradient = 2 * (
             self._position_matrix.T
             @ (self._position_weights * (free_position - position.reshape(-1)))
-            + 4 * self._velocity_matrix.T @ (free_velocity - velocity.reshape(-1))
+            + 6 * self._velocity_matrix.T @ (free_velocity - velocity.reshape(-1))
             - 0.2 * self._difference_matrix.T @ previous
         )
-        previous_input = np.r_[self._previous_command + self._disturbance, np.zeros(3 * (n - 1))]
+        previous_input = np.r_[
+            self._command_gain * self._previous_command + self._disturbance, np.zeros(3 * (n - 1))
+        ]
         matrix = np.zeros((self._qp_rows, 4 * n))
         lower = np.full(self._qp_rows, -np.inf)
         upper = np.full(self._qp_rows, np.inf)
@@ -406,29 +446,33 @@ class StateController(Controller):
         gate_id = self._gate_sequence[self._target_pass]
         normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
         axial = np.dot(obs["pos"] - self._planner.gates[gate_id], normal)
-        advance = self.current_gate_pass_idx > self._target_pass and axial >= min(
-            0.20, self._exit_distance - 0.02
+        advance = self.current_gate_pass_idx > self._target_pass and axial >= max(
+            0.03, min(0.20, self._exit_distance - 0.02)
         )
         discovered = self._planner.changed(obs)
         if advance:
             self._target_pass = min(self.current_gate_pass_idx, len(self._gate_sequence) - 1)
         if discovered:
             self._planner.update(obs)
-        if discovered or advance or (self._route_blocked and self._tick - self._replan_tick >= 10):
+        if discovered or advance or (self._route_blocked and self._tick - self._replan_tick >= 2):
             self._replan(obs)
         if self.current_gate_pass_idx >= len(self._gate_sequence):
             self._path = np.array(obs["pos"], dtype=float)[None, :]
             self._segments = np.empty((0, 3))
         position, velocity = self._references(obs)
         acceleration = self._solve(obs, position, velocity)
-        command = np.clip(acceleration - self._disturbance, -6, 6)
+        command = np.clip(
+            (acceleration - self._disturbance) / self._command_gain,
+            -self._command_limit,
+            self._command_limit,
+        )
         command = np.clip(
             command,
             self._previous_command - self._max_jerk * self._dt,
             self._previous_command + self._max_jerk * self._dt,
         )
         self._previous_command = command.copy()
-        self._previous_acceleration = command + self._disturbance
+        self._previous_acceleration = self._command_gain * command + self._disturbance
         return np.concatenate((obs["pos"], obs["vel"], command, [0, 0, 0, 1], np.zeros(3))).astype(
             np.float32
         )
