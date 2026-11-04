@@ -65,12 +65,16 @@ class LocalTrackPlanner:
             or np.any(alignment < np.cos(0.005 / 2))
         )
 
-    def clear_segments(self, starts: NDArray, ends: NDArray) -> NDArray[np.bool_]:
+    def clear_segments(
+        self, starts: NDArray, ends: NDArray, *, check_bounds: bool = True
+    ) -> NDArray[np.bool_]:
         """Check complete segments against inflated geometry and flight bounds."""
         starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
         delta = ends - starts
-        clear = np.all((starts >= self.lower) & (starts <= self.upper), axis=-1)
-        clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=-1)
+        clear = np.ones(len(starts), dtype=bool)
+        if check_bounds:
+            clear &= np.all((starts >= self.lower) & (starts <= self.upper), axis=-1)
+            clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=-1)
         if len(self.obstacles):
             relative = self.obstacles[None, :, :2] - starts[:, None, :2]
             denominator = np.maximum(np.sum(delta[:, :2] ** 2, axis=-1), 1e-10)

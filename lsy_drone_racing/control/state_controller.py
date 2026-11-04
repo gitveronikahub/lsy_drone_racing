@@ -1,6 +1,6 @@
 """Receding-horizon translational control through the Crazyflie full-state interface.
 
-A visibility route is rounded into checked quintic curves and timed with a point-mass
+A visibility route is fitted with checked gate-to-gate curves and timed with a point-mass
 model. A warm-started quadratic program tracks the resulting position/velocity references
 from measured state, including inner-loop acceleration lag and bounded command rates.
 """
@@ -15,6 +15,7 @@ import numpy as np
 from crazyflow.sim.visualize import draw_line, draw_points
 
 from lsy_drone_racing.control import Controller
+from lsy_drone_racing.control.state_controller_curve import GateCurveOptimizer
 from lsy_drone_racing.control.state_controller_planner import LocalTrackPlanner
 from lsy_drone_racing.control.state_controller_trajectory import PointMassTrajectory
 
@@ -36,17 +37,18 @@ class StateController(Controller):
         self._needs_reset = False
         self._trajectory_curve_cache: dict[bytes, tuple] = {}
         self._dt = 1 / config.env.freq
-        self._horizon_steps = 6
+        self._horizon_steps = 10
         self._prediction_dt = 0.06
-        self._max_speed = 18.41526509  # Per-axis velocity bound, m/s.
-        self._max_acceleration = 25.87688246268825  # Per-axis acceleration bound, m/s².
+        self._max_speed = 6.5  # Per-axis velocity bound, m/s.
+        self._max_acceleration = 15.4  # Per-axis acceleration bound, m/s².
         self._max_jerk = 120.0  # Per-axis command slew limit, m/s³.
         self._prediction_jerk = 45.0  # Smoother future inputs over the coarser prediction grid.
-        self._gate_speed = 3.33
-        self._unseen_gate_speed = 3.676
-        self._trajectory_acceleration = 12.5
-        self._turning_acceleration = 16.0
-        self._takeoff_acceleration = 4.4
+        self._gate_speed = 4.0
+        self._unseen_gate_speed = 2.0
+        self._capture_speed = 2.2  # Recover alignment after measuring a new gate pose.
+        self._trajectory_acceleration = 13.0  # Along-curve acceleration/braking, m/s².
+        self._turning_acceleration = 12.0
+        self._takeoff_acceleration = 6.0
         self._command_limit = 11.0
         self._gate_sequence = np.array(obs["gate_sequence"], dtype=int, copy=True)
         self._gate_directions = np.array(obs["gate_sequence_direction"], dtype=int, copy=True)
@@ -67,6 +69,7 @@ class StateController(Controller):
         limits = config.env.track.safety_limits
         self._planner = LocalTrackPlanner(limits.pos_limit_low, limits.pos_limit_high)
         self._planner.update(obs)
+        self._curve_optimizer = GateCurveOptimizer(self._planner)
         self._build_prediction_matrices()
         self._replan(obs)
 
@@ -117,8 +120,8 @@ class StateController(Controller):
         ]
         # Geometry/velocity slacks allow recovery after sudden measurement updates.
         self._slack_matrix = np.repeat(np.eye(n), 3, axis=0)
-        # Reserve one additional halfspace per stage to commit to the current crossing.
-        self._planes_per_stage = len(self._planner.obstacles) + len(self._planner.box_centres) + 1
+        # Reserve six crossing-corridor faces and one forward-commitment halfspace.
+        self._planes_per_stage = len(self._planner.obstacles) + len(self._planner.box_centres) + 7
         self._qp_rows = 15 * n + n * self._planes_per_stage
         self._qp_hessian = np.zeros((4 * n, 4 * n))
         self._qp_hessian[: 3 * n, : 3 * n] = self._hessian
@@ -230,7 +233,10 @@ class StateController(Controller):
                 unseen_gate_speed=self._unseen_gate_speed,
                 curve_cache=self._trajectory_curve_cache,
                 geometry_signature=self._planner._route_signature,
+                curve_optimizer=self._curve_optimizer,
+                capture_speed=self._capture_speed,
             )
+        self._safe_exit_preview = False
         self._select_route_pass()
 
     def _select_route_pass(self) -> None:
@@ -248,6 +254,7 @@ class StateController(Controller):
         )
         self._advance_clearance = self._exit_distance
         gate_id = self._gate_sequence[self._target_pass]
+        self._safe_exit_preview = self._has_safe_continuation(index)
         normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
         mask = (self._trajectory.source_distance >= window[1] - self._exit_distance) & (
             self._trajectory.source_distance <= window[1] + 0.1
@@ -258,19 +265,48 @@ class StateController(Controller):
             )
             self._advance_clearance = min(self._exit_distance, max(0.05, peak))
 
+    def _has_safe_continuation(self, index: int) -> bool:
+        """Allow lookahead around a frame only when the curve avoids its opening on return."""
+        if index + 1 >= len(self._gate_windows):
+            return False
+        gate_id = self._gate_sequence[self._target_pass]
+        start = self._gate_windows[index][1] - self._exit_distance
+        end = self._gate_windows[index + 1][1] - self._route_exit_distances[index + 1]
+        mask = (self._trajectory.source_distance >= start - 1e-7) & (
+            self._trajectory.source_distance <= end + 1e-7
+        )
+        local = (self._trajectory.positions[mask] - self._planner.gates[gate_id]) @ (
+            self._planner.rotations[gate_id]
+        )
+        if len(local) < 2:
+            return False
+        axial = local[:, 0] * self._gate_directions[self._target_pass]
+        for i in np.flatnonzero((axial[:-1] > 1e-7) & (axial[1:] <= 0)):
+            fraction = axial[i] / (axial[i] - axial[i + 1])
+            crossing = local[i] + fraction * (local[i + 1] - local[i])
+            if np.max(np.abs(crossing[1:])) < 0.48:
+                return False
+        return True
+
     def _references(self, obs: dict[str, NDArray]) -> tuple[NDArray, NDArray]:
         """Sample the point-mass trajectory from measured progress through the current pass."""
         if not len(self._segments) or self._trajectory is None:
-            return np.tile(self._path[0], (self._horizon_steps, 1)), np.zeros(
-                (self._horizon_steps, 3)
+            # Holding a measured point outside the planning bounds prevents every retry.
+            # Return inside along a geometry-checked segment before planning a new route.
+            margin = np.minimum(0.10, (self._planner.upper - self._planner.lower) / 4)
+            target = np.clip(
+                self._path[0], self._planner.lower + margin, self._planner.upper - margin
             )
+            if not self._planner.clear_segments(self._path[0], target, check_bounds=False)[0]:
+                target = self._path[0]
+            return np.tile(target, (self._horizon_steps, 1)), np.zeros((self._horizon_steps, 3))
         position, velocity, self._reference_progress = self._trajectory.references(
             obs["pos"],
             obs["vel"],
             self._horizon_steps,
             self._prediction_dt,
             self._gate_windows[self._target_pass - self._route_first_pass][1],
-            self._commit_exit,
+            self._commit_exit and not self._safe_exit_preview,
             int(obs["n_gates_passed"]) > self._target_pass,
         )
         self._route_progress = float(
@@ -334,7 +370,19 @@ class StateController(Controller):
             )
             progress = np.asarray(self._reference_progress) - crossing
             stage = np.flatnonzero(progress >= 0)
-            clearance = np.minimum(progress[stage], min(0.20, max(0.0, self._exit_distance - 0.02)))
+            if self._safe_exit_preview and len(stage):
+                local = (position - self._planner.gates[gate_id]) @ self._planner.rotations[gate_id]
+                cleared = np.flatnonzero(
+                    (progress >= 0) & (np.max(np.abs(local[:, 1:]), axis=1) >= 0.48)
+                )
+                if len(cleared):
+                    # After going around the frame, the turn may cross its extended
+                    # infinite plane. Keep at least the first committed crossing stage.
+                    stage = stage[stage <= max(stage[0], cleared[0] - 1)]
+            clearance = np.minimum(
+                np.maximum((position[stage] - self._planner.gates[gate_id]) @ normal, 0.0),
+                min(0.20, max(0.0, self._exit_distance - 0.02)),
+            )
             rows = 15 * n + stage * self._planes_per_stage + self._planes_per_stage - 1
             prediction = self._position_matrix.reshape(n, 3, -1)[stage]
             matrix[rows, : 3 * n] = -np.einsum("i,kij->kj", normal, prediction)
@@ -342,6 +390,7 @@ class StateController(Controller):
             upper[rows] = (
                 free_position.reshape(n, 3)[stage] - self._planner.gates[gate_id]
             ) @ normal - clearance
+        self._gate_crossing_constraints(obs, position, free_position, matrix, upper)
         stage, normal, offset = self._planner.separating_planes(position)
         if len(stage):
             order = np.argsort(stage, kind="stable")
@@ -355,6 +404,13 @@ class StateController(Controller):
             matrix[rows, : 3 * n] = -np.einsum("ki,kij->kj", normal, prediction)
             matrix[rows, 3 * n + stage] = -1
             upper[rows] = np.sum(normal * free_position.reshape(n, 3)[stage], axis=-1) - offset
+        # Keep planned effective inputs inside the range that survives command conversion.
+        # Otherwise the QP can predict accelerations that are clipped before transmission.
+        input_lower, input_upper = self._qp_lower.copy(), self._qp_upper.copy()
+        command_offset = np.tile(self._disturbance, n)
+        effective_limit = self._command_gain * self._command_limit
+        input_lower[: 3 * n] = np.maximum(input_lower[: 3 * n], command_offset - effective_limit)
+        input_upper[: 3 * n] = np.minimum(input_upper[: 3 * n], command_offset + effective_limit)
         try:
             result = self._qp_solver(
                 h=self._qp_hessian,
@@ -362,8 +418,8 @@ class StateController(Controller):
                 a=matrix,
                 lba=lower,
                 uba=upper,
-                lbx=self._qp_lower,
-                ubx=self._qp_upper,
+                lbx=input_lower,
+                ubx=input_upper,
                 x0=self._qp_warm_start,
                 lam_a0=self._qp_dual,
                 lam_x0=self._qp_bound_dual,
@@ -393,6 +449,44 @@ class StateController(Controller):
         self._qp_dual.fill(0)
         self._qp_bound_dual.fill(0)
         return np.clip(-2 * obs["vel"], -self._max_acceleration, self._max_acceleration)
+
+    def _gate_crossing_constraints(
+        self,
+        obs: dict[str, NDArray],
+        reference: NDArray,
+        free_position: NDArray,
+        matrix: NDArray,
+        upper: NDArray,
+    ) -> None:
+        """Constrain the interpolated gate crossing between coarse MPC prediction stages."""
+        if not len(self._segments) or int(obs["n_gates_passed"]) > self._target_pass:
+            return
+        gate_id = self._gate_sequence[self._target_pass]
+        rotation = self._planner.rotations[gate_id]
+        gate = self._planner.gates[gate_id]
+        forward = rotation[:, 0] * self._gate_directions[self._target_pass]
+        axial = np.r_[(obs["pos"] - gate) @ forward, (reference - gate) @ forward]
+        crossings = np.flatnonzero((axial[:-1] < 0) & (axial[1:] >= 0))
+        if not len(crossings):
+            return
+        stage = int(crossings[0])
+        fraction = -axial[stage] / (axial[stage + 1] - axial[stage])
+        n = self._horizon_steps
+        prediction = self._position_matrix.reshape(n, 3, -1)
+        free = free_position.reshape(n, 3)
+        before = prediction[stage - 1] if stage else np.zeros((3, 3 * n))
+        before_free = free[stage - 1] if stage else obs["pos"]
+        response = (1 - fraction) * before + fraction * prediction[stage]
+        origin = (1 - fraction) * before_free + fraction * free[stage]
+        axes = np.vstack((rotation.T, -rotation.T))
+        rows = (
+            15 * n
+            + stage * self._planes_per_stage
+            + np.arange(self._planes_per_stage - 7, self._planes_per_stage - 1)
+        )
+        matrix[rows, : 3 * n] = axes @ response
+        matrix[rows, 3 * n + stage] = -1
+        upper[rows] = axes @ (gate - origin) + np.tile([0.03, 0.08, 0.08], 2)
 
     def compute_control(
         self, obs: dict[str, NDArray], info: dict | None = None
