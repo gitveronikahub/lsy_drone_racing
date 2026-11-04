@@ -36,16 +36,16 @@ class StateController(Controller):
         self._needs_reset = False
         self._trajectory_curve_cache: dict[bytes, tuple] = {}
         self._dt = 1 / config.env.freq
-        self._horizon_steps = 12
+        self._horizon_steps = 6
         self._prediction_dt = 0.06
-        self._max_speed = 6.5  # Per-axis velocity bound, m/s.
-        self._max_acceleration = 11.0  # Per-axis acceleration bound, m/s².
+        self._max_speed = 18.41526509  # Per-axis velocity bound, m/s.
+        self._max_acceleration = 25.87688246268825  # Per-axis acceleration bound, m/s².
         self._max_jerk = 120.0  # Per-axis command slew limit, m/s³.
         self._prediction_jerk = 45.0  # Smoother future inputs over the coarser prediction grid.
-        self._gate_speed = 3.0
-        self._unseen_gate_speed = 2.2
-        self._trajectory_acceleration = 10.5
-        self._turning_acceleration = 12.0
+        self._gate_speed = 3.33
+        self._unseen_gate_speed = 3.676
+        self._trajectory_acceleration = 12.5
+        self._turning_acceleration = 16.0
         self._takeoff_acceleration = 4.4
         self._command_limit = 11.0
         self._gate_sequence = np.array(obs["gate_sequence"], dtype=int, copy=True)
