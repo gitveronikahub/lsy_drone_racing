@@ -34,6 +34,7 @@ class LocalTrackPlanner:
         """Store configured flight bounds."""
         self.lower = np.asarray(lower, dtype=float)
         self.upper = np.asarray(upper, dtype=float)
+        self._connector_cache: dict[bytes, tuple[NDArray, bytes]] = {}
 
     def update(self, obs: dict[str, NDArray]) -> None:
         """Copy observable geometry, without reading hidden simulator state."""
@@ -49,6 +50,9 @@ class LocalTrackPlanner:
         ).reshape(-1, 3)
         self.box_rotations = np.repeat(self.rotations, len(_BOX_CENTRES), axis=0)
         self.box_sizes = np.tile(_BOX_SIZES, (len(self.gates), 1))
+        self.box_extents = np.einsum(
+            "bij,bj->bi", np.abs(self.box_rotations), self.box_sizes + 0.12
+        )
 
     def changed(self, obs: dict[str, NDArray]) -> bool:
         """Detect discovery flags, position changes, and orientation-only changes."""
@@ -91,10 +95,43 @@ class LocalTrackPlanner:
             clear &= ~np.any(~separated & (np.maximum(entry, 0) <= np.minimum(exit_, 1)), axis=-1)
         return clear
 
+    def _route_signature(self, route: NDArray) -> bytes:
+        """Fingerprint geometry near a connector, including objects moving into its area."""
+        lower, upper = route[:, :2].min(axis=0), route[:, :2].max(axis=0)
+        boxes = np.all(
+            (self.box_centres[:, :2] + self.box_extents[:, :2] >= lower)
+            & (self.box_centres[:, :2] - self.box_extents[:, :2] <= upper),
+            axis=1,
+        )
+        gates = boxes.reshape(len(self.gates), len(_BOX_CENTRES)).any(axis=1)
+        poles = np.all(
+            (self.obstacles[:, :2] + self.pole_radii[:, None] >= lower)
+            & (self.obstacles[:, :2] - self.pole_radii[:, None] <= upper),
+            axis=1,
+        )
+        return b"".join(
+            array.tobytes()
+            for array in (
+                gates,
+                self.gates[gates],
+                self.rotations[gates],
+                poles,
+                self.obstacles[poles],
+                self.pole_radii[poles],
+            )
+        )
+
     def _connector(self, start: NDArray, end: NDArray) -> NDArray | None:
         """Find a visibility connector, reporting failure instead of returning an unsafe edge."""
         if self.clear_segments(start, end)[0]:
             return np.array([start, end])
+        key = np.r_[start, end].astype(np.float64).tobytes()
+        cached = self._connector_cache.get(key)
+        if cached is not None:
+            route, signature = cached
+            if signature == self._route_signature(route):
+                if self.clear_segments(route[:-1], route[1:]).all():
+                    return route.copy()
         height = np.clip((start[2] + end[2]) / 2, 0.35, self.upper[2] - 0.1)
         nodes = [start, end]
         for pole, radius in zip(self.obstacles, self.pole_radii, strict=True):
@@ -129,7 +166,11 @@ class LocalTrackPlanner:
         route = [1]
         while route[-1] != 0:
             route.append(int(previous[route[-1]]))
-        return nodes[route[::-1]]
+        result = nodes[route[::-1]]
+        self._connector_cache[key] = (result.copy(), self._route_signature(result))
+        if len(self._connector_cache) > 128:
+            del self._connector_cache[next(iter(self._connector_cache))]
+        return result
 
     def gate_path(
         self, start: NDArray, gate_id: int, direction: int

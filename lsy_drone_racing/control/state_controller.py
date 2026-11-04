@@ -1,8 +1,8 @@
 """Receding-horizon translational control through the Crazyflie full-state interface.
 
-A visibility path selects gate approaches and exits. A warm-started quadratic program
-predicts motion from measured state, limits acceleration and its rate of change, and
-follows the local path with a variable speed profile. Inner attitude control is unchanged.
+A visibility route is rounded into checked quintic curves and timed with a point-mass
+model. A warm-started quadratic program tracks the resulting position/velocity references
+from measured state, including inner-loop acceleration lag and bounded command rates.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from crazyflow.sim.visualize import draw_line, draw_points
 
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.state_controller_planner import LocalTrackPlanner
+from lsy_drone_racing.control.state_controller_trajectory import PointMassTrajectory
 
 if TYPE_CHECKING:
     from crazyflow import Sim
@@ -33,6 +34,7 @@ class StateController(Controller):
         super().__init__(obs, info, config)
         self._config = config
         self._needs_reset = False
+        self._trajectory_curve_cache: dict[bytes, tuple] = {}
         self._dt = 1 / config.env.freq
         self._horizon_steps = 12
         self._prediction_dt = 0.06
@@ -42,8 +44,9 @@ class StateController(Controller):
         self._prediction_jerk = 45.0  # Smoother future inputs over the coarser prediction grid.
         self._gate_speed = 3.0
         self._unseen_gate_speed = 2.2
-        self._braking_acceleration = 5.0
-        self._corner_acceleration_fraction = 0.5
+        self._trajectory_acceleration = 10.5
+        self._turning_acceleration = 12.0
+        self._takeoff_acceleration = 4.4
         self._command_limit = 11.0
         self._gate_sequence = np.array(obs["gate_sequence"], dtype=int, copy=True)
         self._gate_directions = np.array(obs["gate_sequence_direction"], dtype=int, copy=True)
@@ -154,18 +157,18 @@ class StateController(Controller):
         self._qp_upper = np.r_[np.full(3 * n, self._max_acceleration), np.full(n, np.inf)]
 
     def _replan(self, obs: dict[str, NDArray]) -> None:
-        """Plan through upcoming gates so intermediate exits are not stopping targets."""
+        """Repair the remaining full route from measured state after a map discovery."""
         # Keep the last valid clearance if a discovery temporarily blocks this route.
         previous_exit = getattr(self, "_exit_distance", 0.20)
         self._path = np.asarray(obs["pos"], dtype=float)[None, :]
         self._gate_windows = []
+        self._route_exit_distances = []
+        self._route_first_pass = self._target_pass
         self._exit_distance = 0.0
         length = 0.0
-        # Two further passes keep the endpoint beyond the short MPC horizon, including
-        # when consecutive gates are close together. Never append an unchecked connector.
-        for pass_idx in range(
-            self._target_pass, min(self._target_pass + 3, len(self._gate_sequence))
-        ):
+        # Plan all remaining gate passes. Passing a gate moves a cursor through this
+        # route; discoveries repair it from measured state and retain cached distant curves.
+        for pass_idx in range(self._target_pass, len(self._gate_sequence)):
             gate_id = self._gate_sequence[pass_idx]
             if pass_idx == self._target_pass and int(obs["n_gates_passed"]) > pass_idx:
                 normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[pass_idx]
@@ -188,6 +191,7 @@ class StateController(Controller):
             gate_start = length + extension - exit_distance
             length += extension
             self._gate_windows.append((max(0.0, gate_start - 0.35), length))
+            self._route_exit_distances.append(exit_distance)
             self._path = np.vstack((self._path, route[1:]))
         self._route_blocked = not self._gate_windows
         if self._route_blocked:
@@ -197,119 +201,86 @@ class StateController(Controller):
         self._segments = np.diff(self._path, axis=0)
         self._lengths = np.linalg.norm(self._segments, axis=-1)
         self._cumulative = np.r_[0, np.cumsum(self._lengths)]
-        self._exit_vertex = (
-            int(np.argmin(np.abs(self._cumulative - self._gate_windows[0][1])))
-            if self._gate_windows
-            else 0
-        )
-        # Approximate the speed sustainable through a rounded polyline corner, using
-        # available turning distance and acceleration rather than a fixed 0.4/0.8 m/s.
-        tangents = self._segments / self._lengths[:, None]
-        cosine = np.clip(np.sum(tangents[:-1] * tangents[1:], axis=-1), -1, 1)
-        blend = np.minimum(0.25, 0.45 * np.minimum(self._lengths[:-1], self._lengths[1:]))
-        radius = blend / np.maximum(np.tan(0.5 * np.arccos(cosine)), 1e-6)
-        self._corner_speeds = np.minimum(
-            self._max_speed,
-            np.sqrt(self._corner_acceleration_fraction * self._max_acceleration * radius),
-        )
-        self._commit_exit = (
-            0 < self._exit_vertex < len(self._segments)
-            and np.dot(tangents[self._exit_vertex - 1], tangents[self._exit_vertex]) < 0
-        )
+        self._exit_vertex = 0
+        self._commit_exit = False
         self._route_progress = 0.0
         self._replan_tick = self._tick
+        self._trajectory = None
+        self._advance_clearance = self._exit_distance
+        if len(self._segments):
+            indices = self._gate_sequence[
+                self._target_pass : self._target_pass + len(self._gate_windows)
+            ]
+            acceleration = (
+                self._takeoff_acceleration
+                if obs["pos"][2] < 0.30
+                else self._trajectory_acceleration
+            )
+            self._trajectory = PointMassTrajectory(
+                self._path,
+                self._planner.clear_segments,
+                self._gate_windows,
+                self._planner.gates[indices],
+                self._planner.gates_visited[indices],
+                obs["vel"],
+                max_speed=self._max_speed,
+                max_acceleration=acceleration,
+                turning_acceleration=self._turning_acceleration,
+                gate_speed=self._gate_speed,
+                unseen_gate_speed=self._unseen_gate_speed,
+                curve_cache=self._trajectory_curve_cache,
+                geometry_signature=self._planner._route_signature,
+            )
+        self._select_route_pass()
+
+    def _select_route_pass(self) -> None:
+        """Advance the gate cursor while preserving the planned curve and its time law."""
+        index = self._target_pass - self._route_first_pass
+        if self._trajectory is None or self._route_blocked or index >= len(self._gate_windows):
+            return
+        self._exit_distance = self._route_exit_distances[index]
+        window = self._gate_windows[index]
+        vertex = int(np.argmin(np.abs(self._cumulative - window[1])))
+        tangent = self._segments / self._lengths[:, None]
+        self._exit_vertex = vertex
+        self._commit_exit = (
+            0 < vertex < len(self._segments) and np.dot(tangent[vertex - 1], tangent[vertex]) < 0
+        )
+        self._advance_clearance = self._exit_distance
+        gate_id = self._gate_sequence[self._target_pass]
+        normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
+        mask = (self._trajectory.source_distance >= window[1] - self._exit_distance) & (
+            self._trajectory.source_distance <= window[1] + 0.1
+        )
+        if np.any(mask):
+            peak = np.max(
+                (self._trajectory.positions[mask] - self._planner.gates[gate_id]) @ normal
+            )
+            self._advance_clearance = min(self._exit_distance, max(0.05, peak))
 
     def _references(self, obs: dict[str, NDArray]) -> tuple[NDArray, NDArray]:
-        """Follow measured progress with continuous velocity through intermediate exits."""
-        n = self._horizon_steps
-        if not len(self._segments):
-            return np.tile(self._path[0], (n, 1)), np.zeros((n, 3))
-        fraction = np.clip(
-            np.sum((obs["pos"] - self._path[:-1]) * self._segments, axis=-1) / self._lengths**2,
-            0,
-            1,
+        """Sample the point-mass trajectory from measured progress through the current pass."""
+        if not len(self._segments) or self._trajectory is None:
+            return np.tile(self._path[0], (self._horizon_steps, 1)), np.zeros(
+                (self._horizon_steps, 3)
+            )
+        position, velocity, self._reference_progress = self._trajectory.references(
+            obs["pos"],
+            obs["vel"],
+            self._horizon_steps,
+            self._prediction_dt,
+            self._gate_windows[self._target_pass - self._route_first_pass][1],
+            self._commit_exit,
+            int(obs["n_gates_passed"]) > self._target_pass,
         )
-        projected = self._path[:-1] + fraction[:, None] * self._segments
-        distance = np.linalg.norm(projected - obs["pos"], axis=-1)
-        distance[self._cumulative[1:] < self._route_progress - 0.05] = np.inf
-        # Nearby/repeated future gates must not attract measured progress to a later
-        # route segment. Only the environment's passage count advances the target.
-        distance[self._cumulative[:-1] >= self._gate_windows[0][1] - 1e-6] = np.inf
-        segment = int(np.argmin(distance))
-        self._route_progress = max(
-            self._route_progress,
-            self._cumulative[segment] + fraction[segment] * self._lengths[segment],
+        self._route_progress = float(
+            np.interp(
+                self._trajectory.progress,
+                self._trajectory.distance,
+                self._trajectory.source_distance,
+            )
         )
-        position, velocity = [], []
-        self._reference_progress = []
-        progress = self._route_progress
-        # Sideways motion or an unfinished reversal is not forward route progress.
-        previous_speed = max(
-            0.0, float(np.dot(obs["vel"], self._segments[segment] / self._lengths[segment]))
-        )
-        for _ in range(n):
-            segment = min(
-                np.searchsorted(self._cumulative, progress, side="right") - 1,
-                len(self._segments) - 1,
-            )
-            speed = min(
-                self._max_speed,
-                np.sqrt(2 * self._max_acceleration * max(0, self._cumulative[-1] - progress)),
-            )
-            for index, (entry, exit_) in enumerate(self._gate_windows):
-                if progress <= exit_:
-                    gate_id = self._gate_sequence[self._target_pass + index]
-                    gate_speed = (
-                        self._gate_speed
-                        if self._planner.gates_visited[gate_id]
-                        else self._unseen_gate_speed
-                    )
-                    speed = min(
-                        speed,
-                        np.sqrt(
-                            gate_speed**2
-                            + 2 * self._braking_acceleration * max(0, entry - progress)
-                        ),
-                    )
-            for corner in range(segment + 1, len(self._segments)):
-                speed = min(
-                    speed,
-                    np.sqrt(
-                        self._corner_speeds[corner - 1] ** 2
-                        + 2
-                        * self._braking_acceleration
-                        * max(0, self._cumulative[corner] - progress)
-                    ),
-                )
-            # A turn's speed limit must release gradually. An instantaneous jump on
-            # the outgoing segment can pull the optimizer back before it crosses.
-            # Build altitude before requesting full horizontal acceleration after takeoff.
-            acceleration_fraction = 0.4 if obs["pos"][2] < 0.30 else 0.6
-            speed = min(
-                speed,
-                previous_speed
-                + acceleration_fraction * self._max_acceleration * self._prediction_dt,
-            )
-            previous_speed = speed
-            progress = min(progress + speed * self._prediction_dt, self._cumulative[-1])
-            self._reference_progress.append(progress)
-            segment = min(
-                np.searchsorted(self._cumulative, progress, side="right") - 1,
-                len(self._segments) - 1,
-            )
-            tangent = self._segments[segment] / self._lengths[segment]
-            position.append(self._path[segment] + tangent * (progress - self._cumulative[segment]))
-            velocity.append(tangent * speed if progress < self._cumulative[-1] else np.zeros(3))
-            if self._commit_exit and progress >= self._gate_windows[0][1]:
-                # A reversal is only released after measured exit clearance. Keep a
-                # positive crossing velocity rather than letting the future return leg
-                # cancel the gate approach inside the finite prediction horizon.
-                position[-1] = self._path[self._exit_vertex]
-                exit_tangent = (
-                    self._segments[self._exit_vertex - 1] / self._lengths[self._exit_vertex - 1]
-                )
-                velocity[-1] = exit_tangent * max(0.4, self._corner_speeds[self._exit_vertex - 1])
-        return np.asarray(position), np.asarray(velocity)
+        return position, velocity
 
     def _solve(self, obs: dict[str, NDArray], position: NDArray, velocity: NDArray) -> NDArray:
         """Solve the constrained QP; return bounded braking on a failed or nonfinite solve."""
@@ -357,7 +328,10 @@ class StateController(Controller):
             normal = (
                 self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
             )
-            crossing = self._gate_windows[0][1] - self._exit_distance
+            crossing = (
+                self._gate_windows[self._target_pass - self._route_first_pass][1]
+                - self._exit_distance
+            )
             progress = np.asarray(self._reference_progress) - crossing
             stage = np.flatnonzero(progress >= 0)
             clearance = np.minimum(progress[stage], min(0.20, max(0.0, self._exit_distance - 0.02)))
@@ -446,16 +420,29 @@ class StateController(Controller):
         gate_id = self._gate_sequence[self._target_pass]
         normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
         axial = np.dot(obs["pos"] - self._planner.gates[gate_id], normal)
-        advance = self.current_gate_pass_idx > self._target_pass and axial >= max(
-            0.03, min(0.20, self._exit_distance - 0.02)
+        relative = self._planner.rotations[gate_id].T @ (obs["pos"] - self._planner.gates[gate_id])
+        route_index = self._target_pass - self._route_first_pass
+        # A rounded, short exit can clear the planned crossing without attaining the
+        # old polyline's axial extremum. Preserve the curve instead of stalling there.
+        curve_exit_cleared = (
+            0 <= route_index < len(self._gate_windows)
+            and self._route_progress >= self._gate_windows[route_index][1] - 0.03
+        )
+        advance = self.current_gate_pass_idx > self._target_pass and (
+            axial >= max(0.03, min(0.20, self._advance_clearance - 0.02))
+            or np.max(np.abs(relative[1:])) > 0.50
+            or curve_exit_cleared
         )
         discovered = self._planner.changed(obs)
         if advance:
             self._target_pass = min(self.current_gate_pass_idx, len(self._gate_sequence) - 1)
         if discovered:
             self._planner.update(obs)
-        if discovered or advance or (self._route_blocked and self._tick - self._replan_tick >= 2):
+        exhausted = self._target_pass - self._route_first_pass >= len(self._gate_windows)
+        if discovered or exhausted or (self._route_blocked and self._tick - self._replan_tick >= 2):
             self._replan(obs)
+        elif advance:
+            self._select_route_pass()
         if self.current_gate_pass_idx >= len(self._gate_sequence):
             self._path = np.array(obs["pos"], dtype=float)[None, :]
             self._segments = np.empty((0, 3))
@@ -493,7 +480,8 @@ class StateController(Controller):
     def render_callback(self, sim: Sim) -> None:
         """Draw the local route and predicted positions."""
         if len(self._path) > 1:
-            draw_line(sim, self._path, rgba=(0, 1, 0, 1))
+            route = self._trajectory.positions if self._trajectory is not None else self._path
+            draw_line(sim, route, rgba=(0, 1, 0, 1))
         draw_line(sim, self.predicted_positions, rgba=(0, 0.5, 1, 1))
         draw_points(sim, self.predicted_positions[:1], rgba=(1, 0, 0, 1), size=0.02)
 
