@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from lsy_drone_racing.control.state_controller_curve import GateCurveOptimizer
+    from lsy_drone_racing.control.state_controller_joint import GatePass, JointGateOptimizer
 
 
 def _bezier(controls: NDArray, parameter: NDArray) -> NDArray:
@@ -53,6 +54,8 @@ class PointMassTrajectory:
         geometry_signature: Callable[[NDArray], bytes] | None = None,
         curve_optimizer: GateCurveOptimizer | None = None,
         capture_speed: float | None = None,
+        joint_optimizer: JointGateOptimizer | None = None,
+        gate_passes: list[GatePass] | None = None,
     ):
         """Preserve gate centres, round free corners, and compute the point-mass time law."""
         points = np.asarray(points, dtype=float)
@@ -93,6 +96,37 @@ class PointMassTrajectory:
                 gate_speed,
                 unseen_gate_speed,
             )
+        self.joint_report = {"status": "disabled", "accepted": False}
+        if joint_optimizer is not None and gate_passes:
+            from lsy_drone_racing.control.state_controller_joint import JointLimits
+
+            proposal = joint_optimizer.improve(
+                self.positions,
+                self.tangents,
+                self.curvatures,
+                self.source_distance,
+                self.sharp_indices,
+                gate_passes,
+                gate_windows,
+                initial_velocity,
+                JointLimits(
+                    max_speed,
+                    max_acceleration,
+                    turning_acceleration,
+                    gate_speed,
+                    unseen_gate_speed,
+                    self._capture_speed,
+                ),
+            )
+            self.joint_report = dict(joint_optimizer.last_report)
+            if proposal is not None:
+                (
+                    self.positions,
+                    self.tangents,
+                    self.curvatures,
+                    self.source_distance,
+                    self.sharp_indices,
+                ) = proposal
         self.distance = np.r_[
             0.0, np.cumsum(np.linalg.norm(np.diff(self.positions, axis=0), axis=1))
         ]
@@ -368,6 +402,13 @@ class PointMassTrajectory:
             0,
             1,
         )
+        exit_distance = float(np.interp(current_exit, self.source_distance, self.distance))
+        # A sampled segment can straddle the current exit. Cap its measured
+        # projection, while still allowing the horizon to preview the safe turn.
+        fraction = np.minimum(
+            fraction,
+            np.clip((exit_distance - self.distance[:-1]) / np.maximum(lengths, 1e-12), 0, 1),
+        )
         projected = self.positions[:-1] + fraction[:, None] * segments
         distance = np.linalg.norm(projected - position, axis=1)
         distance[self.distance[1:] < self.progress - 0.05] = np.inf
@@ -376,7 +417,10 @@ class PointMassTrajectory:
         index = int(distance.argmin())
         # Leave time to recover lateral error before advancing further into a turn.
         tracking_scale = max(0.35, 1 / (1 + (distance[index] / 0.25) ** 2))
-        self.progress = max(self.progress, self.distance[index] + fraction[index] * lengths[index])
+        self.progress = min(
+            exit_distance,
+            max(self.progress, self.distance[index] + fraction[index] * lengths[index]),
+        )
         progress = self.progress
         speed = max(0.0, np.dot(velocity, self.tangents[index]))
         positions, velocities, source_progress = [], [], []
@@ -397,5 +441,9 @@ class PointMassTrajectory:
                 [np.interp(progress, self.distance, self.positions[:, axis]) for axis in range(3)]
             )
             velocities.append(tangent * speed if progress < self.distance[-1] else np.zeros(3))
-            source_progress.append(float(np.interp(progress, self.distance, self.source_distance)))
+            source_progress.append(
+                float(current_exit)
+                if commit_exit and not gate_passed and progress >= exit_distance
+                else float(np.interp(progress, self.distance, self.source_distance))
+            )
         return np.asarray(positions), np.asarray(velocities), source_progress

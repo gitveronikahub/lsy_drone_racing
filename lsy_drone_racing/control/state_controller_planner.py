@@ -30,10 +30,11 @@ _BOX_SIZES = np.array(
 class LocalTrackPlanner:
     """Build collision-checked local paths through oriented gates."""
 
-    def __init__(self, lower: NDArray, upper: NDArray):
+    def __init__(self, lower: NDArray, upper: NDArray, avoid_unscheduled_openings: bool = False):
         """Store configured flight bounds."""
         self.lower = np.asarray(lower, dtype=float)
         self.upper = np.asarray(upper, dtype=float)
+        self.avoid_unscheduled_openings = avoid_unscheduled_openings
         self._connector_cache: dict[bytes, tuple[NDArray, bytes]] = {}
 
     def update(self, obs: dict[str, NDArray]) -> None:
@@ -99,6 +100,89 @@ class LocalTrackPlanner:
             clear &= ~np.any(~separated & (np.maximum(entry, 0) <= np.minimum(exit_, 1)), axis=-1)
         return clear
 
+    def clear_connections(
+        self,
+        starts: NDArray,
+        ends: NDArray,
+        *,
+        check_bounds: bool = True,
+        allowed_gate: int | None = None,
+    ) -> NDArray[np.bool_]:
+        """Check a connector while closing all unscheduled finite gate openings.
+
+        Scheduled entry-to-exit segments use ``clear_segments`` explicitly. Visibility
+        connectors must go around a gate rather than return through its empty opening.
+        """
+        starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
+        clear = self.clear_segments(starts, ends, check_bounds=check_bounds)
+        return clear & self._clear_opening_intersections(starts, ends, allowed_gate)
+
+    def _clear_opening_intersections(
+        self, starts: NDArray, ends: NDArray, allowed_gate: int | None = None
+    ) -> NDArray:
+        """Reject unscheduled intersections with the finite opening rectangles."""
+        first = np.einsum("gij,egi->egj", self.rotations, starts[:, None, :] - self.gates[None])
+        last = np.einsum("gij,egi->egj", self.rotations, ends[:, None, :] - self.gates[None])
+        denominator = last[:, :, 0] - first[:, :, 0]
+        fraction = -first[:, :, 0] / np.where(abs(denominator) > 1e-10, denominator, 1.0)
+        intersection = first + fraction[:, :, None] * (last - first)
+        crossing = (
+            (first[:, :, 0] * last[:, :, 0] < -1e-14) & (fraction > 1e-8) & (fraction < 1 - 1e-8)
+        )
+        opening = np.max(abs(intersection[:, :, 1:]), axis=2) < 0.48
+        if allowed_gate is not None:
+            opening[:, allowed_gate] = False
+        return ~np.any(crossing & opening, axis=1)
+
+    def clear_recovery_connections(self, starts: NDArray, ends: NDArray) -> NDArray:
+        """Check an escape from a box-corner buffer with the same 12 cm radius.
+
+        Ordinary planning uses conservative rectangular box inflation. At a measured
+        corner it can reject a point whose true Euclidean clearance is still >=12 cm.
+        Only the first recovery edge uses exact segment/box distance; subsequent
+        edges and its destination retain the ordinary rectangular inflation.
+        """
+        starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
+        delta = ends - starts
+        clear = np.all((starts >= self.lower) & (starts <= self.upper), axis=1)
+        clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=1)
+        if len(self.obstacles):
+            relative = self.obstacles[None, :, :2] - starts[:, None, :2]
+            fraction = np.clip(
+                np.sum(relative * delta[:, None, :2], axis=2)
+                / np.maximum(np.sum(delta[:, :2] ** 2, axis=1)[:, None], 1e-12),
+                0,
+                1,
+            )
+            distance = np.linalg.norm(relative - fraction[:, :, None] * delta[:, None, :2], axis=2)
+            clear &= np.all(distance > self.pole_radii, axis=1)
+        local = np.einsum("bij,ebi->ebj", self.box_rotations, starts[:, None, :] - self.box_centres)
+        motion = np.einsum("bij,ei->ebj", self.box_rotations, delta)
+        divisor = np.where(abs(motion) > 1e-12, motion, 1.0)
+        cuts = np.concatenate(
+            ((self.box_sizes - local) / divisor, (-self.box_sizes - local) / divisor), axis=2
+        )
+        cuts = np.where(np.tile(abs(motion) > 1e-12, (1, 1, 2)), cuts, 0.0)
+        shape = (*cuts.shape[:2], 1)
+        cuts = np.sort(
+            np.concatenate((np.zeros(shape), np.clip(cuts, 0, 1), np.ones(shape)), axis=2), axis=2
+        )
+        minimum = np.full(cuts.shape[:2], np.inf)
+        for i in range(cuts.shape[2] - 1):
+            low, high = cuts[:, :, i], cuts[:, :, i + 1]
+            midpoint = local + (0.5 * (low + high))[:, :, None] * motion
+            active = abs(midpoint) > self.box_sizes
+            residual = local - np.sign(midpoint) * self.box_sizes
+            numerator = np.sum(np.where(active, residual * motion, 0), axis=2)
+            denominator = np.sum(np.where(active, motion**2, 0), axis=2)
+            parameter = np.clip(-numerator / np.maximum(denominator, 1e-20), low, high)
+            excess = np.maximum(abs(local + parameter[:, :, None] * motion) - self.box_sizes, 0)
+            minimum = np.minimum(minimum, np.sum(excess**2, axis=2))
+        clear &= np.all(minimum >= 0.12**2 - 1e-12, axis=1)
+        if self.avoid_unscheduled_openings:
+            clear &= self._clear_opening_intersections(starts, ends)
+        return clear
+
     def _route_signature(self, route: NDArray) -> bytes:
         """Fingerprint geometry near a connector, including objects moving into its area."""
         lower, upper = route[:, :2].min(axis=0), route[:, :2].max(axis=0)
@@ -127,14 +211,27 @@ class LocalTrackPlanner:
 
     def _connector(self, start: NDArray, end: NDArray) -> NDArray | None:
         """Find a visibility connector, reporting failure instead of returning an unsafe edge."""
-        if self.clear_segments(start, end)[0]:
+        check = self.clear_connections if self.avoid_unscheduled_openings else self.clear_segments
+        recovery = (
+            self.avoid_unscheduled_openings
+            and not self.clear_segments(start, start)[0]
+            and self.clear_recovery_connections(start, start)[0]
+        )
+        if check(start, end)[0] or (
+            recovery
+            and self.clear_segments(end, end)[0]
+            and self.clear_recovery_connections(start, end)[0]
+        ):
             return np.array([start, end])
         key = np.r_[start, end].astype(np.float64).tobytes()
         cached = self._connector_cache.get(key)
         if cached is not None:
             route, signature = cached
             if signature == self._route_signature(route):
-                if self.clear_segments(route[:-1], route[1:]).all():
+                valid = check(route[:-1], route[1:])
+                if recovery:
+                    valid[0] = self.clear_recovery_connections(route[0], route[1])[0]
+                if valid.all():
                     return route.copy()
         height = np.clip((start[2] + end[2]) / 2, 0.35, self.upper[2] - 0.1)
         nodes = [start, end]
@@ -152,11 +249,16 @@ class LocalTrackPlanner:
                     nodes.append(gate + rotation @ np.array([x, y, 0.0]))
         nodes = np.asarray(nodes)
         valid = self.clear_segments(nodes, nodes)
-        if not valid[0] or not valid[1]:
+        if (not valid[0] and not recovery) or not valid[1]:
             return None
         nodes = nodes[np.r_[True, True, valid[2:]]]
         first, second = np.triu_indices(len(nodes), 1)
-        valid = self.clear_segments(nodes[first], nodes[second])
+        valid = check(nodes[first], nodes[second])
+        if recovery:
+            initial = first == 0
+            valid[initial] = self.clear_recovery_connections(
+                nodes[first[initial]], nodes[second[initial]]
+            )
         graph = np.full((len(nodes), len(nodes)), np.inf)
         graph[first[valid], second[valid]] = np.linalg.norm(
             nodes[first[valid]] - nodes[second[valid]], axis=-1
@@ -183,11 +285,17 @@ class LocalTrackPlanner:
         gate = self.gates[gate_id]
         normal = self.rotations[gate_id, :, 0] * direction
         endpoints = []
+
+        def crossing_clear(start: NDArray, end: NDArray) -> bool:
+            if self.avoid_unscheduled_openings:
+                return bool(self.clear_connections(start, end, allowed_gate=gate_id)[0])
+            return bool(self.clear_segments(start, end)[0])
+
         for sign in (-1, 1):
             point = None
             for distance in (0.35, 0.28, 0.22, 0.16, 0.12, 0.08, 0.05):
                 candidate = gate + normal * sign * distance
-                if self.clear_segments(gate, candidate)[0]:
+                if crossing_clear(gate, candidate):
                     point = candidate
                     break
             if point is None:
@@ -195,13 +303,15 @@ class LocalTrackPlanner:
             endpoints.append(point)
         entry, exit_ = endpoints
         connector = self._connector(np.asarray(start), entry)
-        if connector is None or not self.clear_segments(entry, exit_)[0]:
+        if connector is None or not crossing_clear(entry, exit_):
             return None, 0.0
         points = np.vstack((connector, exit_))
         keep = np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=-1) > 0.01]
         return points[keep], float(np.dot(exit_ - gate, normal))
 
-    def separating_planes(self, reference: NDArray) -> tuple[NDArray, NDArray, NDArray]:
+    def separating_planes(
+        self, reference: NDArray, openings_allowed: NDArray | None = None
+    ) -> tuple[NDArray, NDArray, NDArray]:
         """Return local halfspaces ``normal @ position >= offset`` for each prediction stage."""
         stages, normals, offsets = [], [], []
         if len(self.obstacles):
@@ -229,6 +339,20 @@ class LocalTrackPlanner:
         stages.extend(stage)
         normals.extend(normal)
         offsets.extend(np.sum(normal * self.box_centres[box], axis=-1) + half[box, axis])
+        if openings_allowed is not None:
+            local = np.einsum(
+                "gij,kgi->kgj", self.rotations, reference[:, None, :] - self.gates[None]
+            )
+            excess = abs(local) - np.array([0.0, 0.48, 0.48])
+            stage, gate = np.nonzero((excess.max(axis=2) < 0.4) & ~openings_allowed)
+            if len(stage):
+                axis = excess[stage, gate].argmax(axis=1)
+                sign = np.where(local[stage, gate, axis] >= 0, 1.0, -1.0)
+                normal = self.rotations[gate, :, axis] * sign[:, None]
+                half = np.array([0.0, 0.48, 0.48])[axis]
+                stages.extend(stage)
+                normals.extend(normal)
+                offsets.extend(np.sum(normal * self.gates[gate], axis=1) + half)
         return (
             np.asarray(stages, dtype=int),
             np.asarray(normals).reshape(-1, 3),
