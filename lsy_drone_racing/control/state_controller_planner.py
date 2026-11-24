@@ -143,9 +143,21 @@ class LocalTrackPlanner:
         edges and its destination retain the ordinary rectangular inflation.
         """
         starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
+        clear = self.clear_spherical_segments(starts, ends)
+        if self.avoid_unscheduled_openings:
+            clear &= self._clear_opening_intersections(starts, ends)
+        return clear
+
+    def clear_spherical_segments(
+        self, starts: NDArray, ends: NDArray, *, check_bounds: bool = True
+    ) -> NDArray:
+        """Check exact swept-sphere clearance around boxes with a 12 cm radius."""
+        starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
         delta = ends - starts
-        clear = np.all((starts >= self.lower) & (starts <= self.upper), axis=1)
-        clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=1)
+        clear = np.ones(len(starts), dtype=bool)
+        if check_bounds:
+            clear &= np.all((starts >= self.lower) & (starts <= self.upper), axis=1)
+            clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=1)
         if len(self.obstacles):
             relative = self.obstacles[None, :, :2] - starts[:, None, :2]
             fraction = np.clip(
@@ -179,8 +191,6 @@ class LocalTrackPlanner:
             excess = np.maximum(abs(local + parameter[:, :, None] * motion) - self.box_sizes, 0)
             minimum = np.minimum(minimum, np.sum(excess**2, axis=2))
         clear &= np.all(minimum >= 0.12**2 - 1e-12, axis=1)
-        if self.avoid_unscheduled_openings:
-            clear &= self._clear_opening_intersections(starts, ends)
         return clear
 
     def _route_signature(self, route: NDArray) -> bytes:
@@ -310,7 +320,11 @@ class LocalTrackPlanner:
         return points[keep], float(np.dot(exit_ - gate, normal))
 
     def separating_planes(
-        self, reference: NDArray, openings_allowed: NDArray | None = None
+        self,
+        reference: NDArray,
+        openings_allowed: NDArray | None = None,
+        *,
+        rounded_boxes: bool = False,
     ) -> tuple[NDArray, NDArray, NDArray]:
         """Return local halfspaces ``normal @ position >= offset`` for each prediction stage."""
         stages, normals, offsets = [], [], []
@@ -336,9 +350,23 @@ class LocalTrackPlanner:
         axis = excess[stage, box].argmax(axis=-1)
         sign = np.where(relative[stage, box, axis] >= 0, 1, -1)
         normal = self.box_rotations[box, :, axis] * sign[:, None]
+        box_offset = np.sum(normal * self.box_centres[box], axis=-1) + half[box, axis]
+        if rounded_boxes:
+            local = relative[stage, box]
+            difference = local - np.clip(local, -self.box_sizes[box], self.box_sizes[box])
+            distance = np.linalg.norm(difference, axis=1)
+            unit = difference / np.maximum(distance[:, None], 1e-12)
+            inside = distance < 1e-10
+            unit[inside] = np.eye(3)[axis[inside]] * sign[inside, None]
+            normal = np.einsum("bij,bj->bi", self.box_rotations[box], unit)
+            box_offset = (
+                np.sum(normal * self.box_centres[box], axis=1)
+                + np.sum(abs(unit) * self.box_sizes[box], axis=1)
+                + 0.12
+            )
         stages.extend(stage)
         normals.extend(normal)
-        offsets.extend(np.sum(normal * self.box_centres[box], axis=-1) + half[box, axis])
+        offsets.extend(box_offset)
         if openings_allowed is not None:
             local = np.einsum(
                 "gij,kgi->kgj", self.rotations, reference[:, None, :] - self.gates[None]

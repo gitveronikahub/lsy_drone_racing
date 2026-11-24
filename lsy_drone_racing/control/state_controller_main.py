@@ -267,9 +267,7 @@ class StateController(Controller):
                         exit_distance = distance
                         break
             else:
-                route, exit_distance = self._planner.gate_path(
-                    self._path[-1], gate_id, self._gate_directions[pass_idx]
-                )
+                route, exit_distance = self._gate_route(self._path[-1], pass_idx)
             if route is None:
                 break
             if pass_idx == self._target_pass:
@@ -332,6 +330,12 @@ class StateController(Controller):
             )
         self._safe_exit_preview = False
         self._select_route_pass()
+
+    def _gate_route(self, start: NDArray, pass_index: int) -> tuple[NDArray | None, float]:
+        """Build one ordered passage; subclasses may extend its checked exit."""
+        return self._planner.gate_path(
+            start, self._gate_sequence[pass_index], self._gate_directions[pass_index]
+        )
 
     def _select_route_pass(self) -> None:
         """Advance the gate cursor while preserving the planned curve and its time law."""
@@ -702,6 +706,39 @@ class StateController(Controller):
         matrix[rows, 3 * n + stage] = -1
         upper[rows] = axes @ (gate - origin) + np.tile([0.03, 0.08, 0.08], 2)
 
+    def _update_route(self, obs: dict[str, NDArray]) -> None:
+        """Update observed geometry and the confirmed gate/exit cursor for either MPC."""
+        self.current_gate_pass_idx = int(obs["n_gates_passed"])
+        gate_id = self._gate_sequence[self._target_pass]
+        normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
+        axial = np.dot(obs["pos"] - self._planner.gates[gate_id], normal)
+        relative = self._planner.rotations[gate_id].T @ (obs["pos"] - self._planner.gates[gate_id])
+        route_index = self._target_pass - self._route_first_pass
+        # A rounded, short exit can clear the planned crossing without attaining the
+        # old polyline's axial extremum. Preserve the curve instead of stalling there.
+        curve_exit_cleared = (
+            0 <= route_index < len(self._gate_windows)
+            and self._route_progress >= self._gate_windows[route_index][1] - 0.03
+        )
+        advance = self.current_gate_pass_idx > self._target_pass and (
+            axial >= max(0.03, min(0.20, self._advance_clearance - 0.02))
+            or np.max(np.abs(relative[1:])) > 0.50
+            or curve_exit_cleared
+        )
+        discovered = self._planner.changed(obs)
+        if advance:
+            self._target_pass = min(self.current_gate_pass_idx, len(self._gate_sequence) - 1)
+        if discovered:
+            self._planner.update(obs)
+        exhausted = self._target_pass - self._route_first_pass >= len(self._gate_windows)
+        if discovered or exhausted or (self._route_blocked and self._tick - self._replan_tick >= 2):
+            self._replan(obs)
+        elif advance:
+            self._select_route_pass()
+        if self.current_gate_pass_idx >= len(self._gate_sequence):
+            self._path = np.array(obs["pos"], dtype=float)[None, :]
+            self._segments = np.empty((0, 3))
+
     def compute_control(
         self, obs: dict[str, NDArray], info: dict | None = None
     ) -> NDArray[np.float32]:
@@ -725,38 +762,7 @@ class StateController(Controller):
                 -3,
                 3,
             )
-        # Step 2: distinguish environment-confirmed passage from our exit-clearance cursor.
-        self.current_gate_pass_idx = int(obs["n_gates_passed"])
-        gate_id = self._gate_sequence[self._target_pass]
-        normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
-        axial = np.dot(obs["pos"] - self._planner.gates[gate_id], normal)
-        relative = self._planner.rotations[gate_id].T @ (obs["pos"] - self._planner.gates[gate_id])
-        route_index = self._target_pass - self._route_first_pass
-        # A rounded, short exit can clear the planned crossing without attaining the
-        # old polyline's axial extremum. Preserve the curve instead of stalling there.
-        curve_exit_cleared = (
-            0 <= route_index < len(self._gate_windows)
-            and self._route_progress >= self._gate_windows[route_index][1] - 0.03
-        )
-        advance = self.current_gate_pass_idx > self._target_pass and (
-            axial >= max(0.03, min(0.20, self._advance_clearance - 0.02))
-            or np.max(np.abs(relative[1:])) > 0.50
-            or curve_exit_cleared
-        )
-        # Step 3: repair changed/blocked geometry, or reuse the curve and advance its cursor.
-        discovered = self._planner.changed(obs)
-        if advance:
-            self._target_pass = min(self.current_gate_pass_idx, len(self._gate_sequence) - 1)
-        if discovered:
-            self._planner.update(obs)
-        exhausted = self._target_pass - self._route_first_pass >= len(self._gate_windows)
-        if discovered or exhausted or (self._route_blocked and self._tick - self._replan_tick >= 2):
-            self._replan(obs)
-        elif advance:
-            self._select_route_pass()
-        if self.current_gate_pass_idx >= len(self._gate_sequence):
-            self._path = np.array(obs["pos"], dtype=float)[None, :]
-            self._segments = np.empty((0, 3))
+        self._update_route(obs)
         # Step 4: project measured progress, preview the curve, and solve for effective u.
         position, velocity = self._references(obs)
         acceleration = self._solve(obs, position, velocity)
