@@ -68,7 +68,7 @@ class GateCurveOptimizer:
             radial = delta / np.maximum(np.linalg.norm(delta, axis=1)[:, None], 1e-9)
             normal = np.column_stack((radial, np.zeros(len(reference))))
             normals.append(normal)
-            offsets.append(normal @ pole + radius + 0.006)
+            offsets.append(normal @ pole + radius + 0.006 + self.planner.tracking_reserve)
         for centre, rotation, size in zip(
             self.planner.box_centres,
             self.planner.box_rotations,

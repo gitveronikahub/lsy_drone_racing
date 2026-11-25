@@ -52,6 +52,7 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         control_mode=config.env.control_mode,
     )
     viewer = None
+    controller = None
     try:
         if render:
             viewer_sim_config = config.sim.copy_and_resolve_references()
@@ -90,6 +91,7 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         while rclpy.ok():
             t_loop = time.perf_counter()
             obs, info = env.unwrapped.obs(), env.unwrapped.info()
+            info["observation_time"] = t_loop
             obs = {k: v[0] for k, v in obs.items()}
             action = controller.compute_control(obs, info)
             next_obs, reward, terminated, truncated, info = env.step(action)
@@ -109,6 +111,8 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         finished_track = next_obs["n_gates_passed"] == next_obs["gate_sequence"].shape[0]
         logger.info(f"Track time: {ep_time:.3f}s" if finished_track else "Task not completed")
     finally:
+        if controller is not None and hasattr(controller, "close"):
+            controller.close()
         env.close()
         if viewer is not None:
             viewer.close()

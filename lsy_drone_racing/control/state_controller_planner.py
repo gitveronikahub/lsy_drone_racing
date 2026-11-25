@@ -30,11 +30,18 @@ _BOX_SIZES = np.array(
 class LocalTrackPlanner:
     """Build collision-checked local paths through oriented gates."""
 
-    def __init__(self, lower: NDArray, upper: NDArray, avoid_unscheduled_openings: bool = False):
+    def __init__(
+        self,
+        lower: NDArray,
+        upper: NDArray,
+        avoid_unscheduled_openings: bool = False,
+        tracking_reserve: float = 0.0,
+    ):
         """Store configured flight bounds."""
         self.lower = np.asarray(lower, dtype=float)
         self.upper = np.asarray(upper, dtype=float)
         self.avoid_unscheduled_openings = avoid_unscheduled_openings
+        self.tracking_reserve = tracking_reserve
         self._connector_cache: dict[bytes, tuple[NDArray, bytes]] = {}
 
     def update(self, obs: dict[str, NDArray]) -> None:
@@ -143,9 +150,26 @@ class LocalTrackPlanner:
         edges and its destination retain the ordinary rectangular inflation.
         """
         starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
+        clear = self.clear_spherical_segments(starts, ends)
+        if self.avoid_unscheduled_openings:
+            clear &= self._clear_opening_intersections(starts, ends)
+        return clear
+
+    def clear_spherical_segments(
+        self,
+        starts: NDArray,
+        ends: NDArray,
+        *,
+        check_bounds: bool = True,
+        pole_radii: NDArray | None = None,
+    ) -> NDArray:
+        """Check exact swept-sphere clearance around boxes with a 12 cm radius."""
+        starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
         delta = ends - starts
-        clear = np.all((starts >= self.lower) & (starts <= self.upper), axis=1)
-        clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=1)
+        clear = np.ones(len(starts), dtype=bool)
+        if check_bounds:
+            clear &= np.all((starts >= self.lower) & (starts <= self.upper), axis=1)
+            clear &= np.all((ends >= self.lower) & (ends <= self.upper), axis=1)
         if len(self.obstacles):
             relative = self.obstacles[None, :, :2] - starts[:, None, :2]
             fraction = np.clip(
@@ -155,7 +179,9 @@ class LocalTrackPlanner:
                 1,
             )
             distance = np.linalg.norm(relative - fraction[:, :, None] * delta[:, None, :2], axis=2)
-            clear &= np.all(distance > self.pole_radii, axis=1)
+            clear &= np.all(
+                distance > (self.pole_radii if pole_radii is None else pole_radii), axis=1
+            )
         local = np.einsum("bij,ebi->ebj", self.box_rotations, starts[:, None, :] - self.box_centres)
         motion = np.einsum("bij,ei->ebj", self.box_rotations, delta)
         divisor = np.where(abs(motion) > 1e-12, motion, 1.0)
@@ -179,9 +205,58 @@ class LocalTrackPlanner:
             excess = np.maximum(abs(local + parameter[:, :, None] * motion) - self.box_sizes, 0)
             minimum = np.minimum(minimum, np.sum(excess**2, axis=2))
         clear &= np.all(minimum >= 0.12**2 - 1e-12, axis=1)
+        return clear
+
+    def clear_pole_escape(
+        self, starts: NDArray, ends: NDArray, *, require_exit: bool = True
+    ) -> NDArray:
+        """Allow only outward recovery from an observed pole's conservative buffer.
+
+        The exceptional segment must retain 15 cm centre clearance (a 12 cm
+        drone sphere, 1.5 cm pole radius, and 1.5 cm reserve). Its distance to
+        every encroached pole must be nondecreasing along the entire segment.
+        Unknown poles, boxes, bounds and unscheduled openings remain checked.
+        Normal planning and tracking keep their original 19/25 cm pole radii.
+        """
+        starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
+        radial = starts[:, None, :2] - self.obstacles[None, :, :2]
+        initial = np.linalg.norm(radial, axis=2)
+        final = np.linalg.norm(ends[:, None, :2] - self.obstacles[None, :, :2], axis=2)
+        inside = initial <= self.pole_radii
+        outward = np.sum(radial * (ends - starts)[:, None, :2], axis=2) >= -1e-12
+        permitted = self.obstacles_visited & (initial >= 0.15) & outward
+        if require_exit:
+            permitted &= final > self.pole_radii
+        clear = np.all(~inside | permitted, axis=1)
+        radii = np.where(inside & permitted, 0.15 - 1e-10, self.pole_radii)
+        clear &= self.clear_spherical_segments(starts, ends, pole_radii=radii)
         if self.avoid_unscheduled_openings:
             clear &= self._clear_opening_intersections(starts, ends)
         return clear
+
+    def pole_escape(self, start: NDArray) -> NDArray | None:
+        """Find a short, fully checked outward first edge, or report no recovery."""
+        radial = start[:2] - self.obstacles[:, :2]
+        distance = np.linalg.norm(radial, axis=1)
+        inside = distance <= self.pole_radii
+        if not inside.any() or np.any(inside & (~self.obstacles_visited | (distance < 0.15))):
+            return None
+        candidates = []
+        for pole in np.flatnonzero(inside):
+            endpoint = np.array(start, dtype=float, copy=True)
+            endpoint[:2] = (
+                self.obstacles[pole, :2]
+                + (self.pole_radii[pole] + 0.025) * radial[pole] / distance[pole]
+            )
+            candidates.append(endpoint)
+        candidates.sort(key=lambda point: np.linalg.norm(point - start))
+        for endpoint in candidates:
+            if (
+                self.clear_segments(endpoint, endpoint)[0]
+                and self.clear_pole_escape(start, endpoint)[0]
+            ):
+                return endpoint
+        return None
 
     def _route_signature(self, route: NDArray) -> bytes:
         """Fingerprint geometry near a connector, including objects moving into its area."""
@@ -212,6 +287,12 @@ class LocalTrackPlanner:
     def _connector(self, start: NDArray, end: NDArray) -> NDArray | None:
         """Find a visibility connector, reporting failure instead of returning an unsafe edge."""
         check = self.clear_connections if self.avoid_unscheduled_openings else self.clear_segments
+        if not self.clear_segments(start, start)[0]:
+            escape = self.pole_escape(start)
+            if escape is not None:
+                continuation = self._connector(escape, end)
+                if continuation is not None:
+                    return np.vstack((start, continuation))
         recovery = (
             self.avoid_unscheduled_openings
             and not self.clear_segments(start, start)[0]
@@ -310,7 +391,11 @@ class LocalTrackPlanner:
         return points[keep], float(np.dot(exit_ - gate, normal))
 
     def separating_planes(
-        self, reference: NDArray, openings_allowed: NDArray | None = None
+        self,
+        reference: NDArray,
+        openings_allowed: NDArray | None = None,
+        *,
+        rounded_boxes: bool = False,
     ) -> tuple[NDArray, NDArray, NDArray]:
         """Return local halfspaces ``normal @ position >= offset`` for each prediction stage."""
         stages, normals, offsets = [], [], []
@@ -336,9 +421,23 @@ class LocalTrackPlanner:
         axis = excess[stage, box].argmax(axis=-1)
         sign = np.where(relative[stage, box, axis] >= 0, 1, -1)
         normal = self.box_rotations[box, :, axis] * sign[:, None]
+        box_offset = np.sum(normal * self.box_centres[box], axis=-1) + half[box, axis]
+        if rounded_boxes:
+            local = relative[stage, box]
+            difference = local - np.clip(local, -self.box_sizes[box], self.box_sizes[box])
+            distance = np.linalg.norm(difference, axis=1)
+            unit = difference / np.maximum(distance[:, None], 1e-12)
+            inside = distance < 1e-10
+            unit[inside] = np.eye(3)[axis[inside]] * sign[inside, None]
+            normal = np.einsum("bij,bj->bi", self.box_rotations[box], unit)
+            box_offset = (
+                np.sum(normal * self.box_centres[box], axis=1)
+                + np.sum(abs(unit) * self.box_sizes[box], axis=1)
+                + 0.12
+            )
         stages.extend(stage)
         normals.extend(normal)
-        offsets.extend(np.sum(normal * self.box_centres[box], axis=-1) + half[box, axis])
+        offsets.extend(box_offset)
         if openings_allowed is not None:
             local = np.einsum(
                 "gij,kgi->kgj", self.rotations, reference[:, None, :] - self.gates[None]

@@ -36,6 +36,10 @@ Pipeline references (function names are stable navigation targets):
 
 Optional joint crossing optimization lives in ``state_controller_joint.py:JointGateOptimizer``
 and runs before final speed planning only when ``controller.joint_planning`` is enabled.
+Real-time deployments repair routes in isolated processes through
+``state_controller_async.py``; the active preview is rechecked on every new map,
+and stale or inconsistent handovers are rejected. Simulation uses synchronous
+planning unless ``controller.async_planning`` is explicitly enabled.
 All package-relative file references above are relative to ``lsy_drone_racing/``;
 configuration and script paths are relative to the repository root.
 """
@@ -43,6 +47,9 @@ configuration and script paths are relative to the repository root.
 from __future__ import annotations
 
 import logging
+import multiprocessing as mp
+import time
+from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING
 
 import casadi as ca
@@ -50,6 +57,12 @@ import numpy as np
 from crazyflow.sim.visualize import draw_line, draw_points
 
 from lsy_drone_racing.control import Controller
+from lsy_drone_racing.control.state_controller_async import (
+    ROUTE_FIELDS,
+    build_route,
+    checked_route_prefix,
+    initialize_planner,
+)
 from lsy_drone_racing.control.state_controller_curve import GateCurveOptimizer
 from lsy_drone_racing.control.state_controller_joint import GatePass, JointGateOptimizer
 from lsy_drone_racing.control.state_controller_planner import LocalTrackPlanner
@@ -77,6 +90,26 @@ class StateController(Controller):
         self._needs_reset = False
         self._trajectory_curve_cache: dict[bytes, tuple] = {}
         self._dt = 1 / config.env.freq
+        self._previous_observation_time = None
+        self._tracking_reserve = float(config.controller.get("tracking_reserve", 0.0))
+        if not 0 <= self._tracking_reserve <= 0.10:
+            raise ValueError("tracking_reserve must be between 0 and 0.10 metres")
+        # Real deployment supplies timestamps. Faster-than-real-time simulations
+        # retain deterministic planning unless asynchronous operation is requested.
+        self._async_planning = bool(
+            config.controller.get("async_planning", info.get("real_time", False))
+        )
+        self._async_planning &= type(self)._replan is StateController._replan
+        self._async_planning &= type(self)._gate_route is StateController._gate_route
+        self._planning_executor = None
+        self._planning_future = None
+        self._curve_future = None
+        self._map_revision = self._route_revision = 0
+        self._need_replan = False
+        self._need_curve_replan = False
+        self._last_plan_request_tick = -2
+        self.planning_failures = 0
+        self.last_planning_status = "initializing"
         self._horizon_steps = int(config.controller.get("mpc_steps", 10))
         self._prediction_dt = float(config.controller.get("mpc_dt", 0.06))
         if (
@@ -114,7 +147,10 @@ class StateController(Controller):
         self.predicted_positions = np.asarray(obs["pos"])[None, :].copy()
         limits = config.env.track.safety_limits
         self._planner = LocalTrackPlanner(
-            limits.pos_limit_low, limits.pos_limit_high, avoid_unscheduled_openings=True
+            limits.pos_limit_low,
+            limits.pos_limit_high,
+            avoid_unscheduled_openings=True,
+            tracking_reserve=self._tracking_reserve,
         )
         self._planner.update(obs)
         self._curve_optimizer = GateCurveOptimizer(self._planner)
@@ -125,6 +161,189 @@ class StateController(Controller):
         )
         self._build_prediction_matrices()
         self._replan(obs)
+        if self._async_planning:
+            self._start_route_worker(obs)
+
+    def _start_route_worker(self, obs: dict[str, NDArray]) -> None:
+        """Warm the isolated planning process before entering the flight loop."""
+        settings = {
+            name: getattr(self, name)
+            for name in (
+                "_gate_sequence",
+                "_gate_directions",
+                "_max_speed",
+                "_gate_speed",
+                "_unseen_gate_speed",
+                "_capture_speed",
+                "_trajectory_acceleration",
+                "_turning_acceleration",
+                "_takeoff_acceleration",
+                "_tracking_reserve",
+            )
+        }
+        settings["_joint_planning"] = self._joint_optimizer is not None
+        context = mp.get_context("spawn")
+        ready = context.Barrier(2)
+        self._planning_executor = ProcessPoolExecutor(
+            max_workers=2,
+            mp_context=context,
+            initializer=initialize_planner,
+            initargs=(settings, self._planner.lower, self._planner.upper, ready),
+        )
+        try:
+            snapshot = {key: np.array(value, copy=True) for key, value in obs.items()}
+            warmups = [
+                self._planning_executor.submit(
+                    build_route, 0, self._target_pass, 0, snapshot, fit_curves
+                )
+                for fit_curves in (False, True)
+            ]
+            for future in warmups:
+                future.result(timeout=60)
+            self.last_planning_status = "ready"
+        except Exception:
+            self.close()
+            raise
+
+    def _route_prefix_valid(self, obs: dict[str, NDArray], *, handover: bool = False) -> bool:
+        """Validate only the dense control preview, including its live-state connector."""
+        index = self._target_pass - self._route_first_pass
+        if self._trajectory is None or not 0 <= index < len(self._gate_windows):
+            return False
+        self._references(obs)
+        if handover:
+            trajectory = self._trajectory
+            point = np.array(
+                [
+                    np.interp(
+                        trajectory.progress, trajectory.distance, trajectory.positions[:, axis]
+                    )
+                    for axis in range(3)
+                ]
+            )
+            tangent = np.array(
+                [
+                    np.interp(
+                        trajectory.progress, trajectory.distance, trajectory.tangents[:, axis]
+                    )
+                    for axis in range(3)
+                ]
+            )
+            speed = np.linalg.norm(obs["vel"])
+            # Reject a >12 cm position discrepancy or >30 degree tangent
+            # disagreement while moving; geometric clearance alone is insufficient.
+            if np.linalg.norm(obs["pos"] - point) > 0.12:
+                return False
+            if speed > 0.5 and np.dot(obs["vel"], tangent) < 0.866 * speed * np.linalg.norm(
+                tangent
+            ):
+                return False
+        end = self._route_first_pass + len(self._gate_windows)
+        preview_end = float(
+            np.interp(
+                self._reference_progress[-1],
+                self._trajectory.source_distance,
+                self._trajectory.distance,
+            )
+        )
+        preview_distance = max(0.10, preview_end - self._trajectory.progress + 0.05)
+        checked_end = checked_route_prefix(
+            self._planner,
+            self._trajectory,
+            obs["pos"],
+            self._gate_windows,
+            self._gate_sequence[self._route_first_pass : end],
+            self._gate_directions[self._route_first_pass : end],
+            preview_distance,
+        )
+        requested_end = min(
+            self._trajectory.distance[-1], self._trajectory.progress + preview_distance
+        )
+        return checked_end >= requested_end - 1e-7
+
+    def _invalidate_route(self, obs: dict[str, NDArray]) -> None:
+        """Stop using an unchecked route while a replacement is being constructed."""
+        self._path = np.asarray(obs["pos"], dtype=float)[None, :].copy()
+        self._segments = np.empty((0, 3))
+        self._lengths = np.empty(0)
+        self._cumulative = np.zeros(1)
+        self._gate_windows = []
+        self._trajectory = None
+        self._route_blocked = True
+        self._route_progress = 0.0
+        self._safe_exit_preview = False
+
+    def _poll_route_worker(self, obs: dict[str, NDArray]) -> None:
+        """Adopt a current, checked result without ever waiting for a running job."""
+        # Geometry repair has its own worker slot, so a slow curve fit cannot
+        # delay a newly observed gate. At most one job of each kind is outstanding.
+        for field in ("_planning_future", "_curve_future"):
+            future = getattr(self, field)
+            if future is None or not future.done():
+                continue
+            setattr(self, field, None)
+            quick = field == "_planning_future"
+            if quick:
+                self._need_replan = True
+            previous = None
+            try:
+                revision, route = future.result()
+                if not quick and revision != self._map_revision:
+                    continue
+                if not route.get("_route_blocked", True):
+                    previous = {name: getattr(self, name) for name in ROUTE_FIELDS}
+                    for name, value in route.items():
+                        setattr(self, name, value)
+                    self._select_route_pass()
+                    if self._route_prefix_valid(obs, handover=True):
+                        self._route_revision = revision
+                        self._need_replan = revision != self._map_revision
+                        self._need_curve_replan |= quick
+                        self.last_planning_status = (
+                            "accepted" if not self._need_replan else "validated older map"
+                        )
+                    else:
+                        for name, value in previous.items():
+                            setattr(self, name, value)
+                        self.last_planning_status = "stale state"
+                else:
+                    self.last_planning_status = "blocked route"
+            except Exception as error:
+                if previous is not None:
+                    for name, value in previous.items():
+                        setattr(self, name, value)
+                self.planning_failures += 1
+                self.last_planning_status = str(error)
+                logger.warning("State route planning failed: %s", error)
+        if (
+            self._need_replan
+            and self._planning_future is None
+            and self._tick - self._last_plan_request_tick >= 2
+        ):
+            snapshot = {key: np.array(value, copy=True) for key, value in obs.items()}
+            try:
+                self._planning_future = self._planning_executor.submit(
+                    build_route, self._map_revision, self._target_pass, self._tick, snapshot, False
+                )
+                self._last_plan_request_tick = self._tick
+                self._need_replan = False
+            except RuntimeError as error:
+                self.last_planning_status = str(error)
+                self._last_plan_request_tick = self._tick
+        if (
+            self._need_curve_replan
+            and self._curve_future is None
+            and not self._route_blocked
+            and self._route_revision == self._map_revision
+        ):
+            snapshot = {key: np.array(value, copy=True) for key, value in obs.items()}
+            try:
+                self._curve_future = self._planning_executor.submit(
+                    build_route, self._map_revision, self._target_pass, self._tick, snapshot, True
+                )
+                self._need_curve_replan = False
+            except RuntimeError as error:
+                self.last_planning_status = str(error)
 
     def _build_prediction_matrices(self) -> None:
         """Condense ``p_dot=v``, ``v_dot=a``, ``a_dot=(u-a)/tau`` exactly per stage.
@@ -267,9 +486,7 @@ class StateController(Controller):
                         exit_distance = distance
                         break
             else:
-                route, exit_distance = self._planner.gate_path(
-                    self._path[-1], gate_id, self._gate_directions[pass_idx]
-                )
+                route, exit_distance = self._gate_route(self._path[-1], pass_idx)
             if route is None:
                 break
             if pass_idx == self._target_pass:
@@ -333,6 +550,12 @@ class StateController(Controller):
         self._safe_exit_preview = False
         self._select_route_pass()
 
+    def _gate_route(self, start: NDArray, pass_index: int) -> tuple[NDArray | None, float]:
+        """Build one ordered passage; subclasses may extend its checked exit."""
+        return self._planner.gate_path(
+            start, self._gate_sequence[pass_index], self._gate_directions[pass_index]
+        )
+
     def _select_route_pass(self) -> None:
         """Advance the gate cursor while preserving the planned curve and its time law."""
         index = self._target_pass - self._route_first_pass
@@ -391,7 +614,10 @@ class StateController(Controller):
             target = np.clip(
                 self._path[0], self._planner.lower + margin, self._planner.upper - margin
             )
-            if not self._planner.clear_connections(self._path[0], target, check_bounds=False)[0]:
+            escape = self._planner.pole_escape(np.asarray(obs["pos"]))
+            if escape is not None:
+                target = escape
+            elif not self._planner.clear_connections(self._path[0], target, check_bounds=False)[0]:
                 target = self._path[0]
             return np.tile(target, (self._horizon_steps, 1)), np.zeros((self._horizon_steps, 3))
         position, velocity, self._reference_progress = self._trajectory.references(
@@ -702,30 +928,8 @@ class StateController(Controller):
         matrix[rows, 3 * n + stage] = -1
         upper[rows] = axes @ (gate - origin) + np.tile([0.03, 0.08, 0.08], 2)
 
-    def compute_control(
-        self, obs: dict[str, NDArray], info: dict | None = None
-    ) -> NDArray[np.float32]:
-        """Return measured position/velocity and the MPC's compensated acceleration.
-
-        Matching position and velocity references to the measured state lets MPC provide the
-        outer feedback through acceleration feedforward. The existing inner attitude loop
-        converts this input to orientation and thrust. Acceleration excludes gravity.
-        """
-        if self._needs_reset:
-            self.__init__(obs, info or {}, self._config)
-        # Step 1: estimate acceleration and persistent mismatch from measured velocity.
-        measured_acceleration = (obs["vel"] - self._previous_velocity) / self._dt
-        self._previous_velocity = np.array(obs["vel"], dtype=float, copy=True)
-        if self._tick:
-            self._estimated_acceleration = np.clip(
-                0.5 * self._estimated_acceleration + 0.5 * measured_acceleration, -15, 15
-            )
-            self._disturbance = np.clip(
-                self._disturbance + 0.025 * (measured_acceleration - self._previous_acceleration),
-                -3,
-                3,
-            )
-        # Step 2: distinguish environment-confirmed passage from our exit-clearance cursor.
+    def _update_route(self, obs: dict[str, NDArray]) -> None:
+        """Update observed geometry and the confirmed gate/exit cursor for either MPC."""
         self.current_gate_pass_idx = int(obs["n_gates_passed"])
         gate_id = self._gate_sequence[self._target_pass]
         normal = self._planner.rotations[gate_id, :, 0] * self._gate_directions[self._target_pass]
@@ -743,20 +947,73 @@ class StateController(Controller):
             or np.max(np.abs(relative[1:])) > 0.50
             or curve_exit_cleared
         )
-        # Step 3: repair changed/blocked geometry, or reuse the curve and advance its cursor.
         discovered = self._planner.changed(obs)
         if advance:
             self._target_pass = min(self.current_gate_pass_idx, len(self._gate_sequence) - 1)
         if discovered:
             self._planner.update(obs)
+            self._map_revision += 1
         exhausted = self._target_pass - self._route_first_pass >= len(self._gate_windows)
-        if discovered or exhausted or (self._route_blocked and self._tick - self._replan_tick >= 2):
+        needs_repair = (
+            discovered or exhausted or (self._route_blocked and self._tick - self._replan_tick >= 2)
+        )
+        if self._async_planning:
+            if advance:
+                self._select_route_pass()
+            if exhausted or (
+                self._route_revision != self._map_revision and not self._route_prefix_valid(obs)
+            ):
+                self._invalidate_route(obs)
+            self._need_replan |= needs_repair
+            if self.current_gate_pass_idx < len(self._gate_sequence):
+                self._poll_route_worker(obs)
+        elif needs_repair:
             self._replan(obs)
         elif advance:
             self._select_route_pass()
         if self.current_gate_pass_idx >= len(self._gate_sequence):
             self._path = np.array(obs["pos"], dtype=float)[None, :]
             self._segments = np.empty((0, 3))
+
+    def compute_control(
+        self, obs: dict[str, NDArray], info: dict | None = None
+    ) -> NDArray[np.float32]:
+        """Return measured position/velocity and the MPC's compensated acceleration.
+
+        Matching position and velocity references to the measured state lets MPC provide the
+        outer feedback through acceleration feedforward. The existing inner attitude loop
+        converts this input to orientation and thrust. Acceleration excludes gravity.
+        """
+        if self._needs_reset:
+            self.__init__(obs, info or {}, self._config)
+        # Step 1: estimate acceleration and persistent mismatch from measured velocity.
+        observation_time = (info or {}).get("observation_time")
+        elapsed = self._dt
+        if observation_time is not None:
+            if not np.isfinite(observation_time):
+                raise ValueError("observation_time must be a finite monotonic timestamp")
+            if self._previous_observation_time is not None:
+                elapsed = observation_time - self._previous_observation_time
+                if elapsed <= 0:
+                    raise ValueError("observation_time must increase between observations")
+            self._previous_observation_time = observation_time
+        measured_acceleration = (obs["vel"] - self._previous_velocity) / elapsed
+        self._previous_velocity = np.array(obs["vel"], dtype=float, copy=True)
+        if self._tick:
+            decay = 0.5 ** (elapsed / self._dt)
+            self._estimated_acceleration = np.clip(
+                decay * self._estimated_acceleration + (1 - decay) * measured_acceleration, -15, 15
+            )
+            self._disturbance = np.clip(
+                self._disturbance
+                + 0.025
+                * elapsed
+                / self._dt
+                * (measured_acceleration - self._previous_acceleration),
+                -3,
+                3,
+            )
+        self._update_route(obs)
         # Step 4: project measured progress, preview the curve, and solve for effective u.
         position, velocity = self._references(obs)
         acceleration = self._solve(obs, position, velocity)
@@ -774,7 +1031,14 @@ class StateController(Controller):
         self._previous_command = command.copy()
         self._previous_acceleration = self._command_gain * command + self._disturbance
         # Step 6: send instantaneous feedback; curve position/velocity targets stay in MPC.
-        return np.concatenate((obs["pos"], obs["vel"], command, [0, 0, 0, 1], np.zeros(3))).astype(
+        age = (
+            max(0.0, time.perf_counter() - observation_time)
+            if observation_time is not None
+            else 0.0
+        )
+        position = obs["pos"] + obs["vel"] * age + 0.5 * self._estimated_acceleration * age**2
+        velocity = obs["vel"] + self._estimated_acceleration * age
+        return np.concatenate((position, velocity, command, [0, 0, 0, 1], np.zeros(3))).astype(
             np.float32
         )
 
@@ -789,6 +1053,8 @@ class StateController(Controller):
     ) -> bool:
         """Advance the sample counter; race termination remains with the environment."""
         self._tick += 1
+        if terminated or truncated:
+            self.close()
         return False
 
     def render_callback(self, sim: Sim) -> None:
@@ -820,7 +1086,16 @@ class StateController(Controller):
 
     def reset(self) -> None:
         """Reinitialize from the next observation instead of reusing the previous race map."""
+        self.close()
         self._needs_reset = True
+
+    def close(self) -> None:
+        """Release the background planner after flight, reset or an exception."""
+        if self._planning_executor is not None:
+            self._planning_executor.shutdown(wait=False, cancel_futures=True)
+            self._planning_executor = None
+            self._planning_future = None
+            self._curve_future = None
 
     def episode_callback(self) -> None:
         """Discard episode-specific state when the controller is reused."""
