@@ -42,6 +42,7 @@ class LocalTrackPlanner:
         self.upper = np.asarray(upper, dtype=float)
         self.avoid_unscheduled_openings = avoid_unscheduled_openings
         self.tracking_reserve = tracking_reserve
+        self._recovery_state = None
         self._connector_cache: dict[bytes, tuple[NDArray, bytes]] = {}
 
     def update(self, obs: dict[str, NDArray]) -> None:
@@ -234,7 +235,22 @@ class LocalTrackPlanner:
             clear &= self._clear_opening_intersections(starts, ends)
         return clear
 
-    def pole_escape(self, start: NDArray) -> NDArray | None:
+    def _recovery_handover_allowed(
+        self, start: NDArray, end: NDArray, velocity: NDArray | None
+    ) -> bool:
+        """Avoid unnecessary sharp detours while retaining urgent close-pole escapes."""
+        if velocity is None or np.linalg.norm(velocity) <= 0.4:
+            return True
+        delta = end - start
+        if np.dot(delta, velocity) >= 0.866 * np.linalg.norm(delta) * np.linalg.norm(velocity):
+            return True
+        # In the inner half of the recovery buffer, clearance takes priority
+        # over a smooth handover. Outer-buffer grazes can use bounded braking
+        # instead of being forced into a new >30 degree reference direction.
+        distance = np.linalg.norm(self.obstacles[:, :2] - start[:2], axis=1)
+        return bool(np.any(distance < 0.5 * (self.pole_radii + 0.15)))
+
+    def pole_escape(self, start: NDArray, velocity: NDArray | None = None) -> NDArray | None:
         """Find a short, fully checked outward first edge, or report no recovery."""
         radial = start[:2] - self.obstacles[:, :2]
         distance = np.linalg.norm(radial, axis=1)
@@ -252,7 +268,8 @@ class LocalTrackPlanner:
         candidates.sort(key=lambda point: np.linalg.norm(point - start))
         for endpoint in candidates:
             if (
-                self.clear_segments(endpoint, endpoint)[0]
+                self._recovery_handover_allowed(start, endpoint, velocity)
+                and self.clear_segments(endpoint, endpoint)[0]
                 and self.clear_pole_escape(start, endpoint)[0]
             ):
                 return endpoint
@@ -288,7 +305,22 @@ class LocalTrackPlanner:
         """Find a visibility connector, reporting failure instead of returning an unsafe edge."""
         check = self.clear_connections if self.avoid_unscheduled_openings else self.clear_segments
         if not self.clear_segments(start, start)[0]:
-            escape = self.pole_escape(start)
+            velocity = None
+            if self._recovery_state is not None:
+                recovery_start, recovery_velocity = self._recovery_state
+                if np.linalg.norm(start - recovery_start) < 1e-7:
+                    velocity = recovery_velocity
+            inside_pole = np.any(
+                np.linalg.norm(self.obstacles[:, :2] - start[:2], axis=1) <= self.pole_radii
+            )
+            if (
+                inside_pole
+                and self._recovery_handover_allowed(start, end, velocity)
+                and self.clear_segments(end, end)[0]
+                and self.clear_pole_escape(start, end)[0]
+            ):
+                return np.array([start, end])
+            escape = self.pole_escape(start, velocity)
             if escape is not None:
                 continuation = self._connector(escape, end)
                 if continuation is not None:

@@ -466,6 +466,10 @@ class StateController(Controller):
         """
         # Keep the last valid clearance if a discovery temporarily blocks this route.
         previous_exit = getattr(self, "_exit_distance", 0.20)
+        self._planner._recovery_state = (
+            np.array(obs["pos"], copy=True),
+            np.array(obs["vel"], copy=True),
+        )
         self._path = np.asarray(obs["pos"], dtype=float)[None, :]
         self._gate_windows = []
         self._route_exit_distances = []
@@ -614,7 +618,7 @@ class StateController(Controller):
             target = np.clip(
                 self._path[0], self._planner.lower + margin, self._planner.upper - margin
             )
-            escape = self._planner.pole_escape(np.asarray(obs["pos"]))
+            escape = self._planner.pole_escape(np.asarray(obs["pos"]), np.asarray(obs["vel"]))
             if escape is not None:
                 target = escape
             elif not self._planner.clear_connections(self._path[0], target, check_bounds=False)[0]:
