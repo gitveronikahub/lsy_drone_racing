@@ -147,12 +147,17 @@ class AcadosStateMPC:
         ocp.constraints.D = self._base_d[0].copy()
         ocp.constraints.lg = self._lower[0].copy()
         ocp.constraints.ug = self._upper[0].copy()
+        return self._compile_solver(ocp, dt)
+
+    def _compile_solver(self, ocp: AcadosOcp, dt: float) -> AcadosOcpSolver:
+        """Cache a generated solver for the tracking or contouring acceleration model."""
         library_suffix = {"Darwin": "dylib", "Windows": "dll"}.get(platform.system(), "so")
         prefix = "" if os.name == "nt" else "lib"
         dependency = Path(ocp.acados_lib_path) / f"{prefix}acados.{library_suffix}"
         dependency_stamp = dependency.stat().st_mtime_ns if dependency.is_file() else None
         signature = hashlib.sha256(
             Path(__file__).read_bytes()
+            + getattr(self, "_cache_source", b"")
             + self._a.tobytes()
             + self._b.tobytes()
             + str(
@@ -171,7 +176,7 @@ class AcadosStateMPC:
         directory = Path(__file__).resolve().parents[2] / "c_generated_code" / f"state_{signature}"
         directory.mkdir(parents=True, exist_ok=True)
         ocp.code_export_directory = str(directory)
-        library = directory / f"{prefix}acados_ocp_solver_{model.name}.{library_suffix}"
+        library = directory / f"{prefix}acados_ocp_solver_{ocp.model.name}.{library_suffix}"
         json_file = directory / "ocp.json"
         builder = None
         if os.name == "nt":

@@ -1,6 +1,6 @@
-"""File-loader entry point for the MPCC++ controller (importable implementation: mpcc.py)."""
+"""File-loader entry point for acceleration-based MPCC on the state controller pipeline."""
 
-from lsy_drone_racing.control.mpcc import MPCCController as _MPCCController
+from lsy_drone_racing.control.acceleration_mpcc import MPCCController as _MPCCController
 
 
 class MPCCController(_MPCCController):
