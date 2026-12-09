@@ -8,6 +8,7 @@ secrets
 saves
 .pytest_cache
 **/*.json
+!/docs/control/mpcc_level3_validation.json
 !devcontainer.json
 **/*.csv
 plots/

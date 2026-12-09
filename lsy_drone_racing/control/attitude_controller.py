@@ -69,6 +69,10 @@ class AttitudeController(Controller):
             ]
         )
         self._t_total = 22.5  # s
+        speed_scale = float(config.controller.get("speed_scale", 1.0))
+        if not np.isfinite(speed_scale) or not 0 < speed_scale <= 1:
+            raise ValueError("controller.speed_scale must be in (0, 1]")
+        self._t_total /= speed_scale
         t = np.linspace(0, self._t_total, len(waypoints))
         self._des_pos_spline = CubicSpline(t, waypoints)
         self._des_vel_spline = self._des_pos_spline.derivative()

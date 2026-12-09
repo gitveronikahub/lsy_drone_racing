@@ -53,6 +53,8 @@ nav:
       - control/index.md
       - control.controller: control/controller.md
       - control.state_controller: control/state_controller.md
+      - State tracking MPC: control/state_controller_mpc.md
+      - Acceleration-based MPCC++: control/mpcc.md
       - control.attitude_controller: control/attitude_controller.md
       - control.attitude_mpc: control/attitude_mpc.md
     - Environments:

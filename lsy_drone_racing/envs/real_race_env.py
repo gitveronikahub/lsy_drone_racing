@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -273,7 +274,7 @@ class RealRaceCoreEnv:
 
     def info(self) -> dict:
         """Return an info dictionary containing additional information about the environment."""
-        return {}
+        return {"real_time": True, "observation_time": time.perf_counter()}
 
     def _update_track_poses(self):
         """Update the track poses from the motion capture system."""

@@ -92,6 +92,13 @@ class StateController(Controller):
         self._gate_speed = 4.0
         self._unseen_gate_speed = 2.0
         self._capture_speed = 2.2  # Recover alignment after measuring a new gate pose.
+        speed_scale = float(config.controller.get("speed_scale", 1.0))
+        if not np.isfinite(speed_scale) or not 0 < speed_scale <= 1:
+            raise ValueError("controller.speed_scale must be in (0, 1]")
+        self._max_speed *= speed_scale
+        self._gate_speed *= speed_scale
+        self._unseen_gate_speed *= speed_scale
+        self._capture_speed *= speed_scale
         self._trajectory_acceleration = 13.0  # Along-curve acceleration/braking, m/s².
         self._turning_acceleration = 12.0
         self._takeoff_acceleration = 6.0

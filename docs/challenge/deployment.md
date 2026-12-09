@@ -60,6 +60,10 @@ python scripts/deploy.py --config <config_name>.toml --controller <controller_na
 
 The deployment script will first check if the real track poses and the drone starting pose is within acceptable bounds of the configured track. If not, the script will print an error message and terminate. If the poses are correct, the drone will take off, fly through the track, print out the final lap time, and land automatically.
 
+For repeated controller comparisons and automatic speed adjustment, use the
+[hardware evaluation runner](hardware_evaluation.md). It records each trial and waits for
+manual repositioning and start confirmation between flights, including after crashes.
+
 ## Saving a Track Layout (Optional)
 
 If you want to save the measured layout for later use, run the `save_track_as_config.py` script in the `lsy_drone_racing/scripts` folder:
