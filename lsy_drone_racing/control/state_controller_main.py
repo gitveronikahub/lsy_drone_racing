@@ -43,6 +43,7 @@ configuration and script paths are relative to the repository root.
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import casadi as ca
@@ -50,6 +51,7 @@ import numpy as np
 from crazyflow.sim.visualize import draw_line, draw_points
 
 from lsy_drone_racing.control import Controller
+from lsy_drone_racing.control.flight_logging import FlightLoggingMixin
 from lsy_drone_racing.control.state_controller_curve import GateCurveOptimizer
 from lsy_drone_racing.control.state_controller_joint import GatePass, JointGateOptimizer
 from lsy_drone_racing.control.state_controller_planner import LocalTrackPlanner
@@ -63,7 +65,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class StateController(Controller):
+class StateController(FlightLoggingMixin, Controller):
     """Plan and control local gate manoeuvres using a linear acceleration MPC."""
 
     def __init__(self, obs: dict[str, NDArray], info: dict, config: ConfigDict):
@@ -116,6 +118,10 @@ class StateController(Controller):
         self._command_gain = 1.4
         self._disturbance = np.zeros(3)
         self._tick = 0
+        self._map_revision = 0
+        self._route_revision = 0
+        self.planning_failures = 0
+        self.last_planning_status = "initializing"
         self.solver_failures = 0
         self.last_solver_status = "initializing"
         self.predicted_positions = np.asarray(obs["pos"])[None, :].copy()
@@ -132,6 +138,7 @@ class StateController(Controller):
         )
         self._build_prediction_matrices()
         self._replan(obs)
+        self._init_flight_logger(obs, info, config)
 
     def _build_prediction_matrices(self) -> None:
         """Condense ``p_dot=v``, ``v_dot=a``, ``a_dot=(u-a)/tau`` exactly per stage.
@@ -253,6 +260,7 @@ class StateController(Controller):
         only an episode reset reinitializes that feedback state.
         """
         # Keep the last valid clearance if a discovery temporarily blocks this route.
+        self._route_revision += 1
         previous_exit = getattr(self, "_exit_distance", 0.20)
         self._path = np.asarray(obs["pos"], dtype=float)[None, :]
         self._gate_windows = []
@@ -286,7 +294,9 @@ class StateController(Controller):
             self._route_exit_distances.append(exit_distance)
             self._path = np.vstack((self._path, route[1:]))
         self._route_blocked = not self._gate_windows
+        self.last_planning_status = "blocked" if self._route_blocked else "ready"
         if self._route_blocked:
+            self.planning_failures += 1
             self._exit_distance = previous_exit
         keep = np.r_[True, np.linalg.norm(np.diff(self._path, axis=0), axis=-1) > 1e-6]
         self._path = self._path[keep]
@@ -404,6 +414,8 @@ class StateController(Controller):
             )
             if not self._planner.clear_connections(self._path[0], target, check_bounds=False)[0]:
                 target = self._path[0]
+            self._last_ref_pos = np.asarray(target, dtype=float).copy()
+            self._last_ref_vel = np.zeros(3)
             return np.tile(target, (self._horizon_steps, 1)), np.zeros((self._horizon_steps, 3))
         position, velocity, self._reference_progress = self._trajectory.references(
             obs["pos"],
@@ -421,6 +433,8 @@ class StateController(Controller):
                 self._trajectory.source_distance,
             )
         )
+        self._last_ref_pos = position[0].copy()
+        self._last_ref_vel = velocity[0].copy()
         return position, velocity
 
     def _solve(self, obs: dict[str, NDArray], position: NDArray, velocity: NDArray) -> NDArray:
@@ -736,6 +750,7 @@ class StateController(Controller):
         if advance:
             self._target_pass = min(self.current_gate_pass_idx, len(self._gate_sequence) - 1)
         if discovered:
+            self._map_revision += 1
             self._planner.update(obs)
         exhausted = self._target_pass - self._route_first_pass >= len(self._gate_windows)
         if discovered or exhausted or (self._route_blocked and self._tick - self._replan_tick >= 2):
@@ -757,6 +772,7 @@ class StateController(Controller):
         """
         if self._needs_reset:
             self.__init__(obs, info or {}, self._config)
+        t0 = time.perf_counter()
         # Step 1: estimate acceleration and persistent mismatch from measured velocity.
         measured_acceleration = (obs["vel"] - self._previous_velocity) / self._dt
         self._previous_velocity = np.array(obs["vel"], dtype=float, copy=True)
@@ -773,6 +789,7 @@ class StateController(Controller):
         # Step 4: project measured progress, preview the curve, and solve for effective u.
         position, velocity = self._references(obs)
         acceleration = self._solve(obs, position, velocity)
+        self._last_mpc_acc = np.asarray(acceleration, dtype=float).copy()
         # Step 5: convert effective u to acceleration feedforward, then enforce output limits.
         command = np.clip(
             (acceleration - self._disturbance) / self._command_gain,
@@ -787,9 +804,12 @@ class StateController(Controller):
         self._previous_command = command.copy()
         self._previous_acceleration = self._command_gain * command + self._disturbance
         # Step 6: send instantaneous feedback; curve position/velocity targets stay in MPC.
-        return np.concatenate((obs["pos"], obs["vel"], command, [0, 0, 0, 1], np.zeros(3))).astype(
-            np.float32
-        )
+        action = np.concatenate(
+            (obs["pos"], obs["vel"], command, [0, 0, 0, 1], np.zeros(3))
+        ).astype(np.float32)
+
+        self._log_step(t0, obs, info, action)
+        return action
 
     def step_callback(
         self,
@@ -802,6 +822,9 @@ class StateController(Controller):
     ) -> bool:
         """Advance the sample counter; race termination remains with the environment."""
         self._tick += 1
+        self._metadata["final_n_gates_passed"] = int(obs["n_gates_passed"])
+        self._metadata["terminated"] = bool(terminated)
+        self._metadata["truncated"] = bool(truncated)
         return False
 
     def render_callback(self, sim: Sim) -> None:
@@ -833,6 +856,7 @@ class StateController(Controller):
 
     def reset(self) -> None:
         """Reinitialize from the next observation instead of reusing the previous race map."""
+        self.save_log()
         self._needs_reset = True
 
     def episode_callback(self) -> None:
@@ -842,3 +866,7 @@ class StateController(Controller):
     def episode_reset(self) -> None:
         """Request a fresh map, estimator, and optimization state for the next episode."""
         self.reset()
+
+    def close(self) -> None:
+        """Flush buffered telemetry when the flight ends or is interrupted."""
+        self.save_log()

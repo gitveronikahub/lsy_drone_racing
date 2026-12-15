@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,8 +19,9 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def controller() -> MPCCController:
+def controller(tmp_path: Path) -> MPCCController:
     config = load_config(Path(__file__).parents[2] / "config/level2.toml")
+    config.controller.log_dir = str(tmp_path / "flight_logs")
     obs = dict(
         pos=np.array([-0.8, 0.0, 1.0]),
         vel=np.zeros(3),
@@ -169,3 +171,168 @@ def test_takeoff_optimizes_translation_and_climb_together(controller: MPCCContro
     assert action[8] > 0.1
     np.testing.assert_array_equal(action[:3], obs["pos"].astype(np.float32))
     np.testing.assert_array_equal(action[3:6], obs["vel"].astype(np.float32))
+
+
+def test_flight_archive_records_optimized_reference_and_owned_arrays(
+    controller: MPCCController, monkeypatch: pytest.MonkeyPatch
+):
+    from scripts.replay_log import get_time_axis, load_flight_log
+
+    controls = []
+    solve = controller._contouring_solver.solve
+
+    def capture(*args: object, **kwargs: object) -> tuple:
+        states, control = solve(*args, **kwargs)
+        controls.append(control.copy())
+        return states, control
+
+    monkeypatch.setattr(controller._contouring_solver, "solve", capture)
+    obs = controller.test_observation
+    action = controller.compute_control(obs)
+    expected_pos = obs["pos"].copy()
+    expected_ref, frames, _ = controller._path_geometry(controller.predicted_progress[:1])
+    expected_velocity = frames[0, 0] * controls[-1][0, 3]
+    assert np.linalg.norm(controller._buffers["ref_vel"][0]) > 0
+    np.testing.assert_allclose(controller._buffers["ref_pos"][0], expected_ref[0], atol=1e-6)
+    np.testing.assert_allclose(controller._buffers["ref_vel"][0], expected_velocity, atol=1e-6)
+    obs["pos"][:] += 0.001
+    controller.compute_control(obs)
+    assert len(controller._route_snapshots) == 1
+    path = controller.save_log()
+    assert path is not None
+    data, snapshots = load_flight_log(path)
+    assert len(snapshots) == 1
+    for key in controller._buffers:
+        assert len(data[key]) == 2, key
+        assert not data[key].dtype.hasobject, key
+    np.testing.assert_allclose(data["pos"][0], expected_pos, atol=1e-6)
+    np.testing.assert_array_equal(data["action"][0], action)
+    np.testing.assert_array_equal(data["command"][0], action[6:9])
+    assert data["predicted_positions"].shape == (2, controller._horizon_steps, 3)
+    assert data["predicted_progress"].shape == (2, controller._horizon_steps)
+    assert np.all(data["mpcc_prediction_valid"])
+    np.testing.assert_allclose(get_time_axis(data)[0], [0, controller._dt])
+    assert controller.save_log() is None
+
+
+def test_failed_contouring_step_does_not_log_previous_progress(
+    controller: MPCCController, monkeypatch: pytest.MonkeyPatch
+):
+    obs = controller.test_observation
+    controller.compute_control(obs)
+
+    def unavailable(*args: object, **kwargs: object) -> tuple:
+        raise RuntimeError("injected logging recovery")
+
+    monkeypatch.setattr(controller._contouring_solver, "solve", unavailable)
+    controller.compute_control(obs)
+    path = controller.save_log()
+    with np.load(path, allow_pickle=False) as data:
+        np.testing.assert_array_equal(data["mpcc_prediction_valid"], [True, False])
+        assert np.isfinite(data["predicted_progress"][0]).all()
+        assert np.isnan(data["predicted_progress"][1]).all()
+        assert np.isnan(data["progress_speed"][1])
+        assert data["tracking_recoveries"][-1] == 1
+        assert "tracking recovery" in data["solver_status"][-1]
+        np.testing.assert_allclose(data["mpc_acc"][-1], controller._last_mpc_acc)
+
+
+def test_episode_reset_and_close_save_separate_archives(controller: MPCCController):
+    obs = controller.test_observation
+    callback = controller._log_exit_callback
+    controller.compute_control(obs)
+    controller.episode_callback()
+    controller.compute_control(obs)
+    assert controller._log_exit_callback is callback
+    assert len(controller._buffers["tick"]) == 1
+    controller.close()
+    controller.close()
+    paths = list(controller._log_dir.glob("flight_sim_*.npz"))
+    assert len(paths) == 2
+    for path in paths:
+        with np.load(path, allow_pickle=False) as data:
+            np.testing.assert_array_equal(data["tick"], [0])
+
+
+def test_log_write_can_retry_after_io_failure(
+    controller: MPCCController, monkeypatch: pytest.MonkeyPatch
+):
+    controller.compute_control(controller.test_observation)
+    original = np.savez_compressed
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise OSError("injected disk error")
+
+    monkeypatch.setattr(np, "savez_compressed", unavailable)
+    with pytest.raises(OSError, match="injected disk error"):
+        controller.save_log()
+    assert not controller._log_saved
+    monkeypatch.setattr(np, "savez_compressed", original)
+    assert controller.save_log().is_file()
+
+
+def test_logging_can_be_disabled_without_changing_command(controller: MPCCController):
+    obs = controller.test_observation
+    logged_action = controller.compute_control(obs)
+    controller.reset()
+    controller._config.controller.log_enabled = False
+    np.testing.assert_array_equal(controller.compute_control(obs), logged_action)
+    assert not controller._buffers["tick"]
+    assert controller.save_log() is None
+
+
+def test_state_pipeline_uses_same_archive_schema(controller: MPCCController):
+    from lsy_drone_racing.control.state_controller_main import StateController
+
+    state = StateController(controller.test_observation, {"real_time": True}, controller._config)
+    state.compute_control(controller.test_observation)
+    state.close()
+    paths = list(state._log_dir.glob("flight_real_*.npz"))
+    assert len(paths) == 1
+    with np.load(paths[0], allow_pickle=False) as data:
+        assert bool(data["meta_real_time"])
+        assert str(data["meta_controller"]) == "StateController"
+        assert data["predicted_positions"].shape == (1, state._horizon_steps, 3)
+        assert "predicted_progress" not in data
+
+
+def test_sim_interrupt_flushes_log_before_environment_close(
+    controller: MPCCController, monkeypatch: pytest.MonkeyPatch
+):
+    from scripts import sim
+
+    closed = []
+
+    def interrupt(action: NDArray) -> None:
+        raise KeyboardInterrupt
+
+    def close() -> None:
+        assert len(list(controller._log_dir.glob("*.npz"))) == 1
+        closed.append(True)
+
+    env = SimpleNamespace(
+        reset=lambda: (controller.test_observation, {}), step=interrupt, close=close
+    )
+    monkeypatch.setattr(sim.gymnasium, "make", lambda *a, **k: env)
+    monkeypatch.setattr(sim, "JaxToNumpy", lambda env: env)
+    monkeypatch.setattr(sim, "load_controller", lambda path: lambda *a: controller)
+    with pytest.raises(KeyboardInterrupt):
+        sim.simulate(config="level2.toml", render=False)
+    assert closed == [True]
+
+
+def test_report_includes_gate_passed_on_final_environment_step(
+    controller: MPCCController, capsys: pytest.CaptureFixture
+):
+    from scripts.replay_log import load_flight_log, print_evaluation
+
+    obs = controller.test_observation
+    action = controller.compute_control(obs)
+    final_obs = {**obs, "n_gates_passed": np.asarray(1)}
+    controller.step_callback(action, final_obs, 0.0, True, False, {})
+    path = controller.save_log()
+    data, _ = load_flight_log(path)
+    print_evaluation(path, data)
+    assert "Gates Passed   : 1 / 1" in capsys.readouterr().out
+    assert bool(data["meta_terminated"])
+    assert not bool(data["meta_truncated"])

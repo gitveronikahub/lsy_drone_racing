@@ -38,6 +38,17 @@ class MPCCController(StateController):
         self._qp_failures = 0
         self.tracking_recoveries = 0
         super().__init__(obs, info, config)
+        self._mpcc_prediction_valid = False
+        self._metadata["mpcc_settings"] = str(self._settings)
+        for key in (
+            "predicted_progress",
+            "progress_speed",
+            "qp_failures",
+            "tracking_recoveries",
+            "braking_commands",
+            "mpcc_prediction_valid",
+        ):
+            self._buffers[key] = []
 
     @property
     def qp_failures(self) -> int:
@@ -65,6 +76,7 @@ class MPCCController(StateController):
         """Reuse checked spatial planning and discard predictions in the old arc coordinates."""
         super()._replan(obs)
         self._contouring_warm = None
+        self._mpcc_prediction_valid = False
         if self._trajectory is None:
             return
         trajectory = self._trajectory
@@ -126,6 +138,7 @@ class MPCCController(StateController):
 
     def _solve(self, obs: dict[str, NDArray], position: NDArray, velocity: NDArray) -> NDArray:
         """Optimize progress, refreshing path tangents and gate planes between convex QPs."""
+        self._mpcc_prediction_valid = False
         if self._trajectory is None or not len(self._segments):
             return super()._solve(obs, position, velocity)
         n, dt, trajectory = self._horizon_steps, self._prediction_dt, self._trajectory
@@ -208,6 +221,10 @@ class MPCCController(StateController):
             self._reference_progress = np.interp(
                 self.predicted_progress, trajectory.distance, trajectory.source_distance
             )
+            self._mpcc_prediction_valid = True
+            reference, frames, _ = self._path_geometry(self.predicted_progress[:1])
+            self._last_ref_pos = reference[0].copy()
+            self._last_ref_vel = frames[0, 0] * control[0, 3]
             self._contouring_warm = np.vstack((control[1:], control[-1]))
             return control[0, :3]
         self._qp_failures += 1
@@ -217,7 +234,9 @@ class MPCCController(StateController):
         reason = self.last_solver_status
         failures = self.solver_failures
         recovery_position, recovery_velocity = super()._references(obs)
+        self.mpc_solve_time_s = 0.0
         acceleration = super()._solve(obs, recovery_position, recovery_velocity)
+        self.mpc_solve_time_s += elapsed
         if self.solver_failures == failures:
             self.tracking_recoveries += 1
             self.solver_failures += 1
@@ -225,3 +244,23 @@ class MPCCController(StateController):
         else:
             self._braking_commands += 1
         return acceleration
+
+    def _log_step(
+        self, t0: float, obs: dict[str, NDArray], info: dict | None, action: NDArray
+    ) -> None:
+        """Extend shared telemetry with current contouring progress and recovery counters."""
+        super()._log_step(t0, obs, info, action)
+        if not self._log_enabled:
+            return
+        self._buffers["predicted_progress"].append(
+            self.predicted_progress.copy()
+            if self._mpcc_prediction_valid
+            else np.full(self._horizon_steps, np.nan)
+        )
+        self._buffers["progress_speed"].append(
+            float(np.linalg.norm(self._last_ref_vel)) if self._mpcc_prediction_valid else np.nan
+        )
+        self._buffers["mpcc_prediction_valid"].append(self._mpcc_prediction_valid)
+        self._buffers["qp_failures"].append(self.qp_failures)
+        self._buffers["tracking_recoveries"].append(self.tracking_recoveries)
+        self._buffers["braking_commands"].append(self.braking_commands)

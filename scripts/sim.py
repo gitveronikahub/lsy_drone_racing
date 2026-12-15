@@ -71,44 +71,54 @@ def simulate(
     env = JaxToNumpy(env)
 
     ep_times = []
-    for _ in range(n_runs):  # Run n_runs episodes with the controller
-        obs, info = env.reset()
-        controller: Controller = controller_cls(obs, info, config)
-        i = 0
-        fps = 60
+    controller = None
+    try:
+        for _ in range(n_runs):  # Run n_runs episodes with the controller
+            obs, info = env.reset()
+            controller: Controller = controller_cls(obs, info, config)
+            i = 0
+            fps = 60
 
-        while True:
-            curr_time = i / config.env.freq
+            while True:
+                curr_time = i / config.env.freq
 
-            t_loop = time.perf_counter()
-            action = controller.compute_control(obs, info)
-            control_time = time.perf_counter() - t_loop
+                t_loop = time.perf_counter()
+                action = controller.compute_control(obs, info)
+                control_time = time.perf_counter() - t_loop
 
-            obs, reward, terminated, truncated, info = env.step(action)
-            # Update the controller internal state and models.
-            t_callback = time.perf_counter()
-            controller_finished = controller.step_callback(
-                action, obs, reward, terminated, truncated, info
-            )
-            if (exc := time.perf_counter() - t_callback + control_time - 1 / config.env.freq) > 0:
-                logger.warning(f"Controller execution time exceeded loop frequency by {exc:.3f}s.")
-            # Add up reward, collisions
-            if terminated or truncated or controller_finished:
-                break
-            if config.sim.render:  # Render the sim if selected.
-                if ((i * fps) % config.env.freq) < fps:
-                    controller.render_callback(env.unwrapped.sim)
-                    env.render()
-            i += 1
+                obs, reward, terminated, truncated, info = env.step(action)
+                # Update the controller internal state and models.
+                t_callback = time.perf_counter()
+                controller_finished = controller.step_callback(
+                    action, obs, reward, terminated, truncated, info
+                )
+                if (
+                    exc := time.perf_counter() - t_callback + control_time - 1 / config.env.freq
+                ) > 0:
+                    logger.warning(
+                        f"Controller execution time exceeded loop frequency by {exc:.3f}s."
+                    )
+                # Add up reward, collisions
+                if terminated or truncated or controller_finished:
+                    break
+                if config.sim.render:  # Render the sim if selected.
+                    if ((i * fps) % config.env.freq) < fps:
+                        controller.render_callback(env.unwrapped.sim)
+                        env.render()
+                i += 1
 
-        controller.episode_callback()  # Update the controller internal state and models.
-        log_episode_stats(obs, curr_time)
-        controller.episode_reset()
-        finished = obs["n_gates_passed"] == obs["gate_sequence"].shape[0]
-        ep_times.append(curr_time if finished else None)
+            controller.episode_callback()  # Update the controller internal state and models.
+            log_episode_stats(obs, curr_time)
+            controller.episode_reset()
+            finished = obs["n_gates_passed"] == obs["gate_sequence"].shape[0]
+            ep_times.append(curr_time if finished else None)
 
-    # Close the environment
-    env.close()
+    finally:
+        try:
+            if controller is not None and hasattr(controller, "close"):
+                controller.close()
+        finally:
+            env.close()
     return ep_times
 
 

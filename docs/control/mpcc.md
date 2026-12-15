@@ -323,3 +323,46 @@ when configured. Ordinary simulation uses `seed = -1` from `level3.toml`, so use
 fixed-seed benchmark runs for comparisons. Completion time is applied steps / Hz;
 it is independent of host computation time, and one interval above the last-action
 timestamp logged by `scripts/sim.py`.
+
+## Flight logging and replay
+
+The `mpcc-flight-logging` branch is based on `mpcc++`. It selectively ports the
+telemetry and replay support from `logging` without merging that branch's newer
+state-controller planning and feedback changes or its recorded hardware flights.
+The state controller and acceleration MPCC share the buffered logger.
+
+Logging is enabled by default. Each episode writes a compressed
+`flight_logs/flight_sim_<timestamp>.npz` or `flight_real_<timestamp>.npz` on reset
+or close. The simulator and deployment entry points flush on exceptions and
+Ctrl+C; normal interpreter shutdown also attempts to save a still-live controller.
+Telemetry stays in RAM during control. Forced process termination cannot flush it.
+Generated archives are ignored by Git.
+
+Optional settings under `[controller]`:
+
+```toml
+log_enabled = true
+log_dir = "flight_logs"
+```
+
+The archive preserves the `logging` branch's observations, commands, effective
+MPC acceleration, estimated dynamics, timing, route snapshots, and solver/planner
+status fields. MPCC additionally records `predicted_progress`, `progress_speed`,
+`mpcc_prediction_valid`, `qp_failures`, `tracking_recoveries`, and
+`braking_commands`. Its `ref_pos` and `ref_vel` describe the first optimized path
+reference and tangent velocity. During tracking recovery those fields describe
+the recovery reference; MPCC progress is NaN and its validity flag is false.
+`mpc_solve_time_s` includes both contouring and tracking solves during recovery.
+Planner failure counts indicate attempts that produced no usable gate route.
+Control samples contain observations from before the command; final gate count and
+episode termination flags are recorded separately from the environment callback,
+so a last-step gate crossing is included in the evaluation report.
+
+Evaluate the newest log, plot it, or replay a specific flight using the same
+archive format as the `logging` branch:
+
+```bash
+pixi run python scripts/replay_log.py --no-plot
+pixi run python scripts/replay_log.py
+pixi run python scripts/replay_log.py flight_logs/flight_sim_<timestamp>.npz --sim --config config/level3.toml
+```
