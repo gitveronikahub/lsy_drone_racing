@@ -336,3 +336,59 @@ def test_report_includes_gate_passed_on_final_environment_step(
     assert "Gates Passed   : 1 / 1" in capsys.readouterr().out
     assert bool(data["meta_terminated"])
     assert not bool(data["meta_truncated"])
+
+
+def test_native_mocap_stream_survives_between_ticks_and_close(controller: MPCCController):
+    from lsy_drone_racing.utils.sensor_telemetry import SensorTelemetryBuffer
+    from scripts.replay_log import load_flight_log, plot_sensor_telemetry, sensor_stream_diagnostics
+
+    source = SensorTelemetryBuffer()
+    position = np.array([0.1, 0.2, 1.0])
+    quat = np.array([0.0, 0.0, 0.0, 1.0])
+    for i, stamp in enumerate((0, 5_000_000, 5_000_000, 40_000_000)):
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=stamp), frame_id="world")
+        source.append("mocap", header, (position + i * 0.001, quat), "cf1")
+    position[:] = 99  # The logger owns its raw samples independently of callback memory.
+    obs = controller.test_observation
+    action = controller.compute_control(obs, {"sensor_telemetry": source})
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=45_000_000), frame_id="world")
+    source.append("estimator_pose", header, (np.array([0.104, 0.204, 1.004]), quat))
+    source.append("estimator_twist", header, (np.zeros(3), np.zeros(3)))
+    controller.step_callback(action, obs, 0.0, False, False, {"sensor_telemetry": source})
+    source.append("mocap", header, (np.array([np.nan, 0.2, 1.0]), quat), "cf1")
+    source.error = "test receiver error"
+    controller.close()  # Includes the message received after the final controller callback.
+    path = next(controller._log_dir.glob("*.npz"))
+    data, _ = load_flight_log(path)
+    assert len(data["tick"]) == 1
+    assert len(data["mocap_stream_pos"]) == 5
+    assert len(data["estimator_pose_stream_pos"]) == 1
+    assert data["estimator_twist_stream_vel"].shape == (1, 3)
+    np.testing.assert_array_equal(data["mocap_stream_sequence"], np.arange(1, 6))
+    np.testing.assert_allclose(data["mocap_stream_pos"][0], [0.1, 0.2, 1.0])
+    assert np.isnan(data["mocap_stream_pos"][-1, 0])
+    assert not data["mocap_stream_valid"][-1]
+    assert data["mocap_sequence"][0] == 4
+    assert data["mocap_age_s"][0] >= 0
+    assert np.isnan(data["estimator_pose_age_s"][0])
+    assert str(data["meta_sensor_capture_error"]) == "test receiver error"
+    stats = sensor_stream_diagnostics(data, "mocap")
+    assert stats["duplicate_stamps"] == 1
+    assert stats["source_gaps"] == 1
+    assert stats["invalid_samples"] == 1
+    assert all(not array.dtype.hasobject for array in data.values())
+    import matplotlib.pyplot as plt
+
+    plot_sensor_telemetry(data)
+    plt.gcf().savefig(controller._log_dir / "sensor-diagnostics.png")
+    plt.close("all")
+
+
+def test_simulation_marks_raw_mocap_unavailable(controller: MPCCController):
+    controller.compute_control(controller.test_observation)
+    path = controller.save_log()
+    with np.load(path, allow_pickle=False) as data:
+        assert np.isnan(data["mocap_pos"]).all()
+        assert np.isnan(data["mocap_age_s"]).all()
+        assert not data["mocap_valid"].any()
+        assert data["mocap_stream_pos"].shape == (0, 3)

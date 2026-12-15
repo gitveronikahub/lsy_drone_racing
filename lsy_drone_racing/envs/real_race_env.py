@@ -26,6 +26,7 @@ from scipy.spatial.transform import Rotation as R
 from lsy_drone_racing.envs.utils import gate_passed, load_gate_order, load_track
 from lsy_drone_racing.utils.checks import check_drone_start_pos, check_race_track
 from lsy_drone_racing.utils.crazyflie import Crazyflie
+from lsy_drone_racing.utils.sensor_telemetry import RosSensorTelemetry
 
 if TYPE_CHECKING:
     from crazyflow.dynamics import Dynamics
@@ -132,6 +133,7 @@ class RealRaceCoreEnv:
         self.data = EnvData.create(
             n_drones=self.n_drones, n_gates=self.n_gates, n_obstacles=self.n_obstacles
         )
+        self._sensor_telemetry: RosSensorTelemetry | None = None
         self._jit()
 
     def _reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
@@ -166,6 +168,14 @@ class RealRaceCoreEnv:
                 drone_name=self.drone_name,
             )
         self.data.reset(np.stack([self._ros_connector.est_pos[n] for n in self.drone_names]))
+
+        if options.get("log_mocap", True):
+            if self._sensor_telemetry is None:
+                self._sensor_telemetry = RosSensorTelemetry(self.drone_name)
+            self._sensor_telemetry.clear()
+        elif self._sensor_telemetry is not None:
+            self._sensor_telemetry.close()
+            self._sensor_telemetry = None
 
         self.drone.connect(timeout=10.0)
         self.drone.reset(arm=True)
@@ -274,7 +284,11 @@ class RealRaceCoreEnv:
 
     def info(self) -> dict:
         """Return an info dictionary containing additional information about the environment."""
-        return {"real_time": True, "observation_time": time.perf_counter()}
+        return {
+            "real_time": True,
+            "observation_time": time.perf_counter(),
+            "sensor_telemetry": self._sensor_telemetry,
+        }
 
     def _update_track_poses(self):
         """Update the track poses from the motion capture system."""
@@ -361,7 +375,12 @@ class RealRaceCoreEnv:
                 self.drone.close(emergency_stop=True)
             finally:
                 # Close all ROS connections
-                self._ros_connector.close()
+                try:
+                    self._ros_connector.close()
+                finally:
+                    if self._sensor_telemetry is not None:
+                        self._sensor_telemetry.close()
+                        self._sensor_telemetry = None
 
 
 # region Single Drone Env

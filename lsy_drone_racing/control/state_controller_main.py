@@ -822,6 +822,7 @@ class StateController(FlightLoggingMixin, Controller):
     ) -> bool:
         """Advance the sample counter; race termination remains with the environment."""
         self._tick += 1
+        self._capture_sensor_telemetry(info)
         self._metadata["final_n_gates_passed"] = int(obs["n_gates_passed"])
         self._metadata["terminated"] = bool(terminated)
         self._metadata["truncated"] = bool(truncated)

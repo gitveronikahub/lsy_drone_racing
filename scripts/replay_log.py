@@ -36,7 +36,7 @@ def get_time_axis(data: dict[str, np.ndarray]) -> tuple[np.ndarray, str]:
     """Choose measured observation times, simulation ticks, or wall time."""
     obs_t = data["observation_time"]
     if np.all(np.isfinite(obs_t)) and len(obs_t) > 1:
-        return obs_t - obs_t[0], "Vicon Observation Time (s)"
+        return obs_t - obs_t[0], "Observation Read Time (s)"
     is_real_time = bool(np.asarray(data.get("meta_real_time", False)).item())
     if not is_real_time and "tick" in data and "meta_dt" in data:
         return data["tick"].astype(np.float64) * float(data["meta_dt"]), "Simulation Time (s)"
@@ -116,9 +116,9 @@ def print_evaluation(path: Path, data: dict[str, np.ndarray]) -> None:
         f"Max = {np.max(dist_norm):5.2f} m/s² | Final = {np.round(dist[-1], 2)}"
     )
 
-    print("\n--- Real-Time Compute & Vicon Health ---")
+    print("\n--- Real-Time Compute & Observation Reads ---")
     print(
-        f"Vicon Age      : Mean = {np.mean(age_ms):5.2f} ms | "
+        f"Read-to-log Age: Mean = {np.mean(age_ms):5.2f} ms | "
         f"P95 = {np.percentile(age_ms, 95):5.2f} ms | Max = {np.max(age_ms):5.2f} ms"
     )
     print(f"Control Loop   : Mean = {np.mean(loop_ms):5.2f} ms | Max = {np.max(loop_ms):5.2f} ms")
@@ -133,7 +133,195 @@ def print_evaluation(path: Path, data: dict[str, np.ndarray]) -> None:
             f"Tracking Recoveries: {int(data['tracking_recoveries'][-1])} | "
             f"Braking Commands: {int(data['braking_commands'][-1])}"
         )
+    print_sensor_evaluation(data)
     print("=" * 68 + "\n")
+
+
+def sensor_stream_diagnostics(data: dict[str, np.ndarray], stream: str) -> dict:
+    """Measure timestamp gaps and raw steps; these are diagnostics, not noise estimates."""
+    prefix = f"{stream}_stream_"
+    stamp = data.get(prefix + "stamp_s", np.array([]))
+    receive = data.get(prefix + "receive_time", np.array([]))
+    if not len(stamp):
+        return {"samples": 0}
+    source_dt = np.diff(stamp)
+    receive_dt = np.diff(receive)
+    positive = source_dt[np.isfinite(source_dt) & (source_dt > 0)]
+    nominal = float(np.median(positive)) if len(positive) else np.nan
+    receive_positive = receive_dt[np.isfinite(receive_dt) & (receive_dt > 0)]
+    receive_nominal = float(np.median(receive_positive)) if len(receive_positive) else np.nan
+    result = {
+        "samples": len(stamp),
+        "duplicate_stamps": int(np.count_nonzero(source_dt == 0)),
+        "backwards_stamps": int(np.count_nonzero(source_dt < 0)),
+        "source_gaps": int(np.count_nonzero(source_dt > 3 * nominal)),
+        "receipt_gaps": int(np.count_nonzero(receive_dt > 3 * receive_nominal)),
+        "nominal_period_s": nominal,
+        "max_receipt_gap_s": float(np.max(receive_positive)) if len(receive_positive) else np.nan,
+        "invalid_stamps": int(np.count_nonzero(~np.isfinite(stamp) | (stamp <= 0))),
+        "invalid_samples": int(np.count_nonzero(~data[prefix + "valid"])),
+    }
+    if prefix + "pos" in data:
+        position = data.get(prefix + "pos", np.empty((0, 3)))
+        steps = np.linalg.norm(np.diff(position, axis=0), axis=1)
+        finite = steps[np.isfinite(steps)]
+        result["max_position_step_m"] = float(np.max(finite)) if len(finite) else np.nan
+    return result
+
+
+def matched_sensor_residuals(data: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Compare nearest local receipts in a common frame without assuming source clock sync."""
+    raw_t = data.get("mocap_stream_receive_time", np.array([]))
+    est_t = data.get("estimator_pose_stream_receive_time", np.array([]))
+    if not len(raw_t) or not len(est_t):
+        return np.empty(0), np.empty((0, 3))
+    indices = np.searchsorted(est_t, raw_t)
+    right = np.clip(indices, 0, len(est_t) - 1)
+    left = np.clip(indices - 1, 0, len(est_t) - 1)
+    nearest = np.where(np.abs(est_t[left] - raw_t) < np.abs(est_t[right] - raw_t), left, right)
+    same_frame = data["mocap_stream_frame_id"] == data["estimator_pose_stream_frame_id"][nearest]
+    valid = (
+        same_frame
+        & (data["mocap_stream_frame_id"] != "")
+        & data["mocap_stream_valid"]
+        & data["estimator_pose_stream_valid"][nearest]
+        & (np.abs(est_t[nearest] - raw_t) <= 2 * float(data["meta_dt"]))
+    )
+    residual = data["mocap_stream_pos"] - data["estimator_pose_stream_pos"][nearest]
+    return raw_t[valid], residual[valid]
+
+
+def print_sensor_evaluation(data: dict[str, np.ndarray]) -> None:
+    """Report raw/filtered stream coverage and avoid labelling read time as Vicon latency."""
+    print("\n--- Native-Rate Mocap / Estimator Diagnostics ---")
+    for stream in ("mocap", "estimator_pose", "estimator_twist"):
+        stats = sensor_stream_diagnostics(data, stream)
+        if not stats["samples"]:
+            print(f"{stream}: no native sensor messages recorded")
+            continue
+        print(
+            f"{stream}: {stats['samples']} messages | "
+            f"median source period {stats['nominal_period_s'] * 1000:.2f} ms | "
+            f"invalid samples/stamps {stats['invalid_samples']}/{stats['invalid_stamps']} | "
+            f"duplicate stamps {stats['duplicate_stamps']} | "
+            f"backwards stamps {stats['backwards_stamps']}"
+        )
+        print(
+            f"  Gaps >3x median: source {stats['source_gaps']}, receipt {stats['receipt_gaps']} | "
+            f"max receipt gap {stats['max_receipt_gap_s'] * 1000:.2f} ms"
+        )
+        if "max_position_step_m" in stats:
+            print(f"  Maximum raw position step: {stats['max_position_step_m'] * 100:.2f} cm")
+        age = data.get(f"{stream}_age_s", np.array([]))
+        finite_age = age[np.isfinite(age)]
+        if len(finite_age):
+            print(
+                f"  Local receipt age: P95 {np.percentile(finite_age, 95) * 1000:.2f} ms | "
+                f"max {np.max(finite_age) * 1000:.2f} ms"
+            )
+    _, residual = matched_sensor_residuals(data)
+    if len(residual):
+        norm = np.linalg.norm(residual, axis=1)
+        print(
+            f"Receipt-aligned raw/estimated position difference: "
+            f"RMS {np.sqrt(np.mean(norm**2)) * 100:.2f} cm | max {np.max(norm) * 100:.2f} cm"
+        )
+        print("  Includes timing/filter delay and real motion; it is not measurement-noise RMS.")
+    error = str(data.get("meta_sensor_capture_error", ""))
+    if error:
+        print(f"Sensor capture error: {error}")
+
+
+def plot_sensor_telemetry(data: dict[str, np.ndarray]) -> None:
+    """Expose raw pose jitter, finite differences, quaternion quality, and message timing."""
+    raw_t = data.get("mocap_stream_receive_time", np.array([]))
+    if not len(raw_t):
+        return
+    origin = data["wall_time"][0]
+    raw_pos = data["mocap_stream_pos"]
+    raw_stamp = data["mocap_stream_stamp_s"]
+    est_t = data.get("estimator_pose_stream_receive_time", np.array([]))
+    fig, axes = plt.subplots(2, 2, figsize=(15, 9), constrained_layout=True)
+    fig.suptitle("Raw Vicon / mocap and estimator diagnostics (local receipt time)")
+    for axis, color in enumerate(("tab:blue", "tab:orange", "tab:green")):
+        axes[0, 0].plot(
+            raw_t - origin, raw_pos[:, axis], color=color, alpha=0.6, label=f"Raw {'xyz'[axis]}"
+        )
+        if len(est_t):
+            axes[0, 0].plot(
+                est_t - origin,
+                data["estimator_pose_stream_pos"][:, axis],
+                color=color,
+                ls="--",
+                label=f"Estimated {'xyz'[axis]}",
+            )
+    axes[0, 0].set_title("Raw and estimated position (check frame_id before comparing)")
+    axes[0, 0].set_ylabel("Position (m)")
+    delta = np.diff(raw_stamp)
+    valid = np.isfinite(delta) & (delta > 0)
+    speed = np.full(len(delta), np.nan)
+    speed[valid] = np.linalg.norm(np.diff(raw_pos, axis=0)[valid] / delta[valid, None], axis=1)
+    axes[0, 1].plot(raw_t[1:] - origin, speed, label="Raw finite-difference speed")
+    twist_t = data.get("estimator_twist_stream_receive_time", np.array([]))
+    if len(twist_t):
+        axes[0, 1].plot(
+            twist_t - origin,
+            np.linalg.norm(data["estimator_twist_stream_vel"], axis=1),
+            ls="--",
+            label="Estimated speed",
+        )
+    quat = data["mocap_stream_quat"]
+    norms = np.linalg.norm(quat, axis=1)
+    quat_valid = valid & (norms[:-1] > 1e-8) & (norms[1:] > 1e-8)
+    angular_speed = np.full(len(delta), np.nan)
+    dot = np.sum(quat[:-1][quat_valid] * quat[1:][quat_valid], axis=1)
+    cosine = np.clip(np.abs(dot) / (norms[:-1][quat_valid] * norms[1:][quat_valid]), 0, 1)
+    angular_speed[quat_valid] = np.degrees(2 * np.arccos(cosine)) / delta[quat_valid]
+    angular_axis = axes[0, 1].twinx()
+    angular_axis.plot(
+        raw_t[1:] - origin,
+        angular_speed,
+        color="tab:orange",
+        alpha=0.5,
+        label="Raw angular speed (quaternion sign invariant)",
+    )
+    if len(twist_t):
+        angular_axis.plot(
+            twist_t - origin,
+            np.degrees(np.linalg.norm(data["estimator_twist_stream_ang_vel"], axis=1)),
+            color="tab:red",
+            ls="--",
+            alpha=0.6,
+            label="Estimated angular speed",
+        )
+    angular_axis.set_ylabel("Angular speed (deg/s)")
+    angular_axis.legend(loc="lower right", fontsize=8)
+    axes[0, 1].set_title("Unfiltered pose derivatives (motion and measurement noise)")
+    axes[0, 1].set_ylabel("Speed (m/s)")
+    axes[1, 0].plot(raw_t[1:] - origin, delta * 1000, label="Source stamp interval")
+    axes[1, 0].plot(raw_t[1:] - origin, np.diff(raw_t) * 1000, label="Local receipt interval")
+    axes[1, 0].set_title("Repeated stamps, reordering, and gaps")
+    axes[1, 0].set_ylabel("Message interval (ms)")
+    quat_norm = np.linalg.norm(data["mocap_stream_quat"], axis=1)
+    axes[1, 1].plot(raw_t - origin, quat_norm, label="Raw quaternion norm")
+    axes[1, 1].axhline(1, color="gray", ls=":")
+    residual_t, residual = matched_sensor_residuals(data)
+    if len(residual):
+        other = axes[1, 1].twinx()
+        other.plot(
+            residual_t - origin,
+            np.linalg.norm(residual, axis=1) * 100,
+            color="tab:red",
+            alpha=0.6,
+            label="Receipt-aligned pose difference",
+        )
+        other.set_ylabel("Raw/estimated position difference (cm)")
+        other.legend(loc="lower right", fontsize=8)
+    axes[1, 1].set_title("Quaternion quality and raw/filtered position difference")
+    for ax in axes.flat:
+        ax.set_xlabel("Local receipt time relative to first command (s)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
 
 
 def plot_telemetry(path: Path, data: dict[str, np.ndarray], snapshots: list[np.ndarray]) -> None:
@@ -204,12 +392,20 @@ def plot_telemetry(path: Path, data: dict[str, np.ndarray], snapshots: list[np.n
     ax3.grid(True, alpha=0.3)
     ax3.legend(ncol=2, fontsize=8)
 
-    # 4. Real-time loop & Vicon latency
+    # 4. Real-time loop and actual local sensor receipt ages
     ax4 = fig.add_subplot(2, 2, 4)
     budget_ms = float(data["meta_dt"]) * 1000.0
     ax4.plot(t, data["compute_time_s"] * 1000.0, label="Total compute_control (ms)")
     ax4.plot(t, data["mpc_solve_time_s"] * 1000.0, label="MPC solve (ms)")
-    ax4.plot(t, data["obs_age"] * 1000.0, alpha=0.75, label="Vicon obs age (ms)")
+    ax4.plot(t, data["obs_age"] * 1000.0, alpha=0.5, label="Observation read-to-log (ms)")
+    for stream, label in (
+        ("mocap", "Raw mocap"),
+        ("estimator_pose", "Estimated pose"),
+        ("estimator_twist", "Estimated twist"),
+    ):
+        age = data.get(f"{stream}_age_s", np.array([]))
+        if np.any(np.isfinite(age)):
+            ax4.plot(t, age * 1000.0, label=f"{label} receipt age (ms)")
     ax4.axhline(budget_ms, color="red", ls="--", label=f"Control period ({budget_ms:.0f} ms)")
     ax4.set_title("Real-Time Compute & Sensor Latency")
     ax4.set_xlabel(time_label)
@@ -217,6 +413,7 @@ def plot_telemetry(path: Path, data: dict[str, np.ndarray], snapshots: list[np.n
     ax4.grid(True, alpha=0.3)
     ax4.legend(fontsize=8)
 
+    plot_sensor_telemetry(data)
     plt.show()
 
 

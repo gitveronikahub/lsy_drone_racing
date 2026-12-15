@@ -366,3 +366,57 @@ pixi run python scripts/replay_log.py --no-plot
 pixi run python scripts/replay_log.py
 pixi run python scripts/replay_log.py flight_logs/flight_sim_<timestamp>.npz --sim --config config/level3.toml
 ```
+
+### Raw Vicon / mocap data
+
+Hardware flights record raw drone poses from `/tf` and the estimator's
+`/drones/<name>/estimate/pose` and `/estimate/twist` topics. A separate ROS callback
+thread buffers received messages at their incoming rate, including messages
+between controller ticks. The existing controller observation and filtering stay
+the same. The logger drains these buffers during control, callbacks, and final
+save, so a last message after the final command is retained. The capture starts
+before radio connection/arming, providing pre-control data for stationary checks.
+
+Each archive contains three independent event streams, which can have more
+samples than the control loop:
+
+| Prefix | Measurements |
+| --- | --- |
+| `mocap_stream_` | Raw `pos`, `quat` from Vicon's ROS TF stream |
+| `estimator_pose_stream_` | Filtered `pos`, `quat` |
+| `estimator_twist_stream_` | Filtered `vel`, `ang_vel` |
+
+Every stream includes `stamp_s` (publisher ROS header), `receive_time` (local
+`time.perf_counter`), `receive_unix_s`, local `sequence`, `valid`, `frame_id`, and
+`child_frame_id`. Positions are metres and quaternions are stored as XYZW exactly
+as received. Twist values are m/s and rad/s; retain their message frame when
+interpreting them. Invalid/nonfinite samples and outliers remain in the archive.
+The validity flag checks finite values and nonzero quaternion norm, without
+clipping or removing measurement spikes. Sequence numbers count local callbacks,
+not Vicon hardware frames.
+
+At each control tick, `mocap_pos`, `mocap_quat`, and each stream's `_stamp_s`,
+`_receive_time`, `_sequence`, `_valid`, and `_age_s` fields identify its latest
+received sample. Receipt ages expose stale data even when a stationary pose does
+not change. Missing sensor data is NaN, sequence -1, and valid false; simulation
+does not substitute its true state for raw mocap data. Receiver errors are saved
+as `meta_sensor_capture_error`.
+
+`replay_log.py` now reports missing streams, invalid samples/stamps, repeated or
+backwards timestamps, source/receipt gaps greater than three times the median
+period, and receipt ages. Its additional figure shows raw/filtered positions,
+unfiltered linear/angular speed, quaternion norms, timestamp jitter, and
+receipt-aligned raw/filtered position differences. A difference includes real
+motion and filter/timing delay; it is not a calibrated measurement-noise RMS.
+Only matching coordinate frames and nearby local receipts are used for that
+comparison. Sender clocks may differ, so source-to-receipt subtraction is not
+reported as calibrated Vicon latency. The previous `obs_age` field remains for
+compatibility and is labelled observation-read age, rather than Vicon age.
+
+Capture is enabled by default for real flights. Set `log_mocap = false` under
+`[deploy]` to disable the ROS diagnostic receiver. Best-effort ROS delivery can
+lose messages; detected gaps are evidence to inspect, not an exact dropped-frame
+count. These topics expose tracked object poses, not individual camera/marker
+measurements or the estimator covariance. Live ROS/Vicon operation needs to be
+checked in the lab; offline tests exercise message callbacks, archive persistence,
+stream timing, and cleanup with simulated messages.

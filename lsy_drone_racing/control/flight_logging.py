@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from lsy_drone_racing.utils.sensor_telemetry import STREAM_FIELDS
+
 if TYPE_CHECKING:
     from ml_collections import ConfigDict
     from numpy.typing import NDArray
@@ -41,6 +43,9 @@ class FlightLoggingMixin:
         self._last_mpc_acc = np.zeros(3, dtype=np.float64)
         self._route_snapshots: list[NDArray[np.float32]] = []
         self._last_route_sig: tuple[int, int, int] | None = None
+        self._sensor_telemetry = info.get("sensor_telemetry")
+        self._sensor_streams = {stream: [] for stream in STREAM_FIELDS}
+        self._sensor_latest: dict[str, dict] = {}
         self._buffers: dict[str, list] = {
             "tick": [],
             "wall_time": [],
@@ -77,7 +82,17 @@ class FlightLoggingMixin:
             "planning_failures": [],
             "planning_status": [],
         }
+        for stream in STREAM_FIELDS:
+            for field in ("age_s", "stamp_s", "receive_time", "sequence", "valid"):
+                self._buffers[f"{stream}_{field}"] = []
+        self._buffers["mocap_pos"] = []
+        self._buffers["mocap_quat"] = []
         self._metadata = {
+            "sensor_receive_clock": "time.perf_counter (local monotonic seconds)",
+            "sensor_stamp_clock": "publisher ROS header stamp; may differ between publishers",
+            "observation_time_source": "observation read time, not a sensor stamp",
+            "sensor_pose_units": "position=m; quaternion=xyzw",
+            "sensor_twist_units": "velocity=m/s; angular_velocity=rad/s; see frame_id",
             "controller": type(self).__name__,
             "timestamp": datetime.now().isoformat(),
             "dt": float(self._dt),
@@ -93,6 +108,20 @@ class FlightLoggingMixin:
         if self._log_enabled and not hasattr(self, "_log_exit_callback"):
             self._log_exit_callback = partial(_flush_on_exit, weakref.ref(self))
             atexit.register(self._log_exit_callback)
+
+    def _capture_sensor_telemetry(self, info: dict | None = None) -> None:
+        """Drain native-rate streams once, including events received after the last command."""
+        if not self._log_enabled:
+            return
+        source = (info or {}).get("sensor_telemetry")
+        if source is not None:
+            self._sensor_telemetry = source
+        if self._sensor_telemetry is None:
+            return
+        batches, self._sensor_latest = self._sensor_telemetry.drain()
+        for stream, samples in batches.items():
+            self._sensor_streams[stream].extend(samples)
+        self._metadata["sensor_capture_error"] = self._sensor_telemetry.error
 
     def _record_route_snapshot(self) -> int:
         """Store the active green curve only when a replan or pass update alters it."""
@@ -114,6 +143,20 @@ class FlightLoggingMixin:
         if not self._log_enabled:
             return
         compute_time = time.perf_counter() - t0
+        self._capture_sensor_telemetry(info)
+        sample_time = time.perf_counter()
+        for stream in STREAM_FIELDS:
+            latest = self._sensor_latest.get(stream, {})
+            received = latest.get("receive_time", np.nan)
+            self._buffers[f"{stream}_age_s"].append(
+                max(0.0, sample_time - received) if np.isfinite(received) else np.nan
+            )
+            for field in ("stamp_s", "receive_time", "sequence", "valid"):
+                default = False if field == "valid" else (-1 if field == "sequence" else np.nan)
+                self._buffers[f"{stream}_{field}"].append(latest.get(field, default))
+        mocap = self._sensor_latest.get("mocap", {})
+        self._buffers["mocap_pos"].append(mocap.get("pos", np.full(3, np.nan)).copy())
+        self._buffers["mocap_quat"].append(mocap.get("quat", np.full(4, np.nan)).copy())
         obs_time = (info or {}).get("observation_time")
         obs_time_val = float(obs_time) if obs_time is not None else np.nan
         obs_age = max(0.0, time.perf_counter() - obs_time_val) if obs_time is not None else 0.0
@@ -178,6 +221,7 @@ class FlightLoggingMixin:
         """Write buffered flight telemetry to a compressed .npz archive."""
         if getattr(self, "_log_saved", True) or not getattr(self, "_buffers", {}).get("tick"):
             return None
+        self._capture_sensor_telemetry()
         if filepath is None:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             mode = "real" if self._metadata.get("real_time") else "sim"
@@ -194,6 +238,29 @@ class FlightLoggingMixin:
         payload["num_route_snapshots"] = np.asarray(len(self._route_snapshots), dtype=np.int32)
         for idx, snap in enumerate(self._route_snapshots):
             payload[f"route_snap_{idx}"] = snap
+
+        for stream, samples in self._sensor_streams.items():
+            fields = (
+                *STREAM_FIELDS[stream],
+                "stamp_s",
+                "receive_time",
+                "receive_unix_s",
+                "sequence",
+                "valid",
+                "frame_id",
+                "child_frame_id",
+            )
+            for field in fields:
+                if samples:
+                    values = np.asarray([sample[field] for sample in samples])
+                elif field in STREAM_FIELDS[stream]:
+                    values = np.empty((0, 4 if field == "quat" else 3))
+                else:
+                    dtype = (
+                        str if field.endswith("frame_id") else (bool if field == "valid" else float)
+                    )
+                    values = np.empty(0, dtype=dtype)
+                payload[f"{stream}_stream_{field}"] = values
 
         filepath.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(filepath, **payload)
