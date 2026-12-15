@@ -43,6 +43,7 @@ class Limits:
     timeout: float = 60.0
     no_progress: float = 15.0
     takeoff_timeout: float = 8.0
+    takeoff_height: float = 0.15
     frozen_pose: float = 1.0
     max_control_time: float = 0.25
     max_tilt: float = 70.0
@@ -160,6 +161,56 @@ def close_trial(env: Any, successful: bool) -> None:
     env.close()  # Stops/disconnects the radio and closes mocap even if return-to-start fails.
 
 
+def update_takeoff(
+    record: dict, obs: dict, home: np.ndarray, elapsed: float, limits: Limits
+) -> None:
+    """Record lift-off from measured height, independently of controller/solver success."""
+    height_gain = float(obs["pos"][2] - home[2])
+    record["max_height_gain_m"] = max(record["max_height_gain_m"], height_gain)
+    if not record["takeoff_detected"] and height_gain > limits.takeoff_height:
+        record.update(takeoff_detected=True, takeoff_time_s=elapsed, phase="race")
+
+
+def takeoff_diagnostics(samples: dict, controller: Any, control_mode: str) -> dict:
+    """Describe transmitted commands without treating them as measured thrust or arming status."""
+    actions = np.asarray(samples["action"])
+    diagnostics = {
+        "transmitted_control_steps": len(actions),
+        "last_transmitted_action": actions[-1].tolist() if len(actions) else None,
+        "last_solver_status": str(getattr(controller, "last_solver_status", "unavailable")),
+    }
+    if len(actions):
+        if control_mode == "state":
+            for name, column in (
+                ("position_z_m", 2),
+                ("velocity_z_m_s", 5),
+                ("acceleration_z_m_s2", 8),
+            ):
+                diagnostics[f"commanded_{name}_range"] = [
+                    float(np.min(actions[:, column])),
+                    float(np.max(actions[:, column])),
+                ]
+        else:
+            diagnostics["commanded_collective_thrust_n_range"] = [
+                float(np.min(actions[:, 3])),
+                float(np.max(actions[:, 3])),
+            ]
+    return diagnostics
+
+
+def session_stop_reason(record: dict) -> str | None:
+    """Keep startup failures and fatal errors out of the racing-speed tuning search."""
+    if record["status"] in {"setup_error", "exception", "cleanup_error", "ros_shutdown"}:
+        return str(record.get("error", record["status"]))
+    if not record["takeoff_detected"]:
+        return (
+            f"Takeoff was not confirmed ({record['status']}); no speed adjustment or retry. "
+            "Inspect the drone, battery, arming/link state, mocap and full-state command response "
+            "before starting a new session. See takeoff_diagnostics and the saved samples."
+        )
+    return None
+
+
 def run_trial(
     env: Any,
     controller_cls: Any,
@@ -171,8 +222,19 @@ def run_trial(
     """Run one bounded flight, always closing hardware and recording operator interrupts."""
     controller = None
     successful = False
-    record = {"status": "setup_error", "success": False, "gates_passed": 0, "gate_times_s": []}
-    samples = {key: [] for key in ("time_s", "pos", "quat", "vel", "action", "control_ms")}
+    record = {
+        "status": "setup_error",
+        "success": False,
+        "gates_passed": 0,
+        "gate_times_s": [],
+        "phase": "setup",
+        "takeoff_detected": False,
+        "takeoff_time_s": None,
+        "max_height_gain_m": 0.0,
+    }
+    samples = {
+        key: [] for key in ("time_s", "pos", "quat", "vel", "action", "control_ms", "solver_status")
+    }
     low = np.asarray(config.env.track.safety_limits.pos_limit_low)
     high = np.asarray(config.env.track.safety_limits.pos_limit_high)
     period = 1 / config.env.freq
@@ -187,8 +249,8 @@ def run_trial(
         controller = controller_cls(obs, info, config)
         record["initialization_s"] = time.perf_counter() - initialized
         started = last_progress = last_pose_change = time.perf_counter()
+        record["phase"] = "takeoff"
         previous_pose = None
-        airborne = False
         while True:
             tick = time.perf_counter()
             elapsed = tick - started
@@ -203,17 +265,17 @@ def run_trial(
             pose = np.r_[obs["pos"], obs["quat"]]
             if previous_pose is None or not np.array_equal(previous_pose, pose):
                 last_pose_change, previous_pose = tick, pose
-            airborne |= obs["pos"][2] > home[2] + 0.15
             if fault:
                 record["status"] = fault
                 break
-            if airborne and obs["pos"][2] < home[2] + 0.06:
+            update_takeoff(record, obs, home, elapsed, limits)
+            if record["takeoff_detected"] and obs["pos"][2] < home[2] + 0.06:
                 record["status"] = "ground_contact"
                 break
             if elapsed >= limits.timeout:
                 record["status"] = "timeout"
                 break
-            if not airborne and elapsed >= limits.takeoff_timeout:
+            if not record["takeoff_detected"] and elapsed >= limits.takeoff_timeout:
                 record["status"] = "takeoff_timeout"
                 break
             if tick - last_progress >= limits.no_progress:
@@ -245,6 +307,7 @@ def run_trial(
                 ("vel", obs["vel"]),
                 ("action", action),
                 ("control_ms", control_time * 1000),
+                ("solver_status", str(getattr(controller, "last_solver_status", "unavailable"))),
             ):
                 samples[key].append(np.array(value, copy=True))
             progress = int(obs["n_gates_passed"])
@@ -259,11 +322,12 @@ def run_trial(
             if fault:
                 record["status"] = fault
                 break
-            if airborne and obs["pos"][2] < home[2] + 0.06:
+            update_takeoff(record, obs, home, time.perf_counter() - started, limits)
+            if record["takeoff_detected"] and obs["pos"][2] < home[2] + 0.06:
                 record["status"] = "ground_contact"
                 break
             finished = controller.step_callback(action, obs, reward, terminated, truncated, info)
-            if progress == len(obs["gate_sequence"]):
+            if record["takeoff_detected"] and progress == len(obs["gate_sequence"]):
                 record["status"] = "completed"
                 successful = True
                 break
@@ -283,15 +347,22 @@ def run_trial(
         record["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         record["success"] = successful
+        record["failure_stage"] = None if successful else record["phase"]
         record["flight_time_s"] = time.perf_counter() - started if started is not None else 0.0
         try:
             # Stop the radio before potentially slow controller/worker cleanup.
             close_trial(env, successful)
         except KeyboardInterrupt:
-            record.update(success=False, status="interrupted")
+            record.update(success=False, status="interrupted", failure_stage="cleanup")
         except Exception as exc:
-            record.update(success=False, status="cleanup_error", error=str(exc))
+            record.update(
+                success=False, status="cleanup_error", failure_stage="cleanup", error=str(exc)
+            )
         finally:
+            if not record["takeoff_detected"]:
+                record["takeoff_diagnostics"] = takeoff_diagnostics(
+                    samples, controller, config.env.control_mode
+                )
             if controller is not None:
                 for key in ("solver_failures", "qp_failures", "braking_commands"):
                     value = getattr(controller, key, None)
@@ -300,7 +371,12 @@ def run_trial(
                     if hasattr(controller, "close"):
                         controller.close()
                 except Exception as exc:
-                    record.update(success=False, status="cleanup_error", error=str(exc))
+                    record.update(
+                        success=False,
+                        status="cleanup_error",
+                        failure_stage="cleanup",
+                        error=str(exc),
+                    )
     latency = np.asarray(samples["control_ms"])
     record.update(
         control_steps=len(latency),
@@ -347,6 +423,10 @@ def write_report(output: Path, records: list[dict], tuners: dict[str, SpeedTuner
             "mean_success_time_s": float(np.mean(times)) if times else None,
             "validated_speed_scale": tuner.best,
             "deadline_misses": sum(record.get("deadline_misses", 0) for record in runs),
+            "takeoff_failures": sum(
+                record.get("phase") == "takeoff" and not record["takeoff_detected"]
+                for record in runs
+            ),
         }
     temporary = output / "report.tmp"
     temporary.write_text(json.dumps({"summary": summaries, "trials": records}, indent=2) + "\n")
@@ -366,6 +446,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--speed-step", type=float, default=0.1)
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--no-progress", type=float, default=15.0)
+    parser.add_argument("--takeoff-timeout", type=float, default=8.0)
+    parser.add_argument(
+        "--takeoff-height",
+        type=float,
+        default=0.15,
+        help="Measured height gain in metres required to confirm takeoff",
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -380,6 +467,8 @@ def parse_args() -> argparse.Namespace:
         args.speed_step,
         args.timeout,
         args.no_progress,
+        args.takeoff_timeout,
+        args.takeoff_height,
     )
     if not all(math.isfinite(value) and value > 0 for value in values):
         parser.error("Speed and time limits must be finite and positive")
@@ -430,8 +519,15 @@ def main() -> None:
         toml.dump(base.to_dict(), handle)
     records: list[dict] = []
     tuners: dict[str, SpeedTuner] = {}
-    limits = Limits(timeout=args.timeout, no_progress=args.no_progress)
+    limits = Limits(
+        timeout=args.timeout,
+        no_progress=args.no_progress,
+        takeoff_timeout=args.takeoff_timeout,
+        takeoff_height=args.takeoff_height,
+    )
     home = np.asarray(base.env.track.drones[0]["pos"], dtype=float)
+    if home[2] + limits.takeoff_height >= base.env.track.safety_limits.pos_limit_high[2]:
+        raise ValueError("Takeoff detection height must be below the configured altitude limit")
     rclpy.init()
     try:
         for path in controllers:
@@ -474,13 +570,9 @@ def main() -> None:
                 print(json.dumps(record, indent=2))
                 if record["status"] == "interrupted":
                     return
-                if record["status"] in {
-                    "setup_error",
-                    "exception",
-                    "cleanup_error",
-                    "ros_shutdown",
-                }:
-                    raise RuntimeError(f"Session stopped: {record.get('error', record['status'])}")
+                stop_reason = session_stop_reason(record)
+                if stop_reason:
+                    raise RuntimeError(f"Session stopped: {stop_reason}")
                 # Hardware is stopped/disconnected before waiting for a human.
                 try:
                     answer = input("Was the flight collision-free with normal hardware? [y/N/q]: ")

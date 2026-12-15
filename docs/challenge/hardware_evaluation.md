@@ -42,14 +42,44 @@ collision-free and the hardware behaved normally. Only `y` counts as a clean com
 This covers collisions that the environment does not detect. Ctrl-C stops the current
 flight and exits; completed trial records remain saved.
 
+## If the drone does not take off
+
+Lift-off must be observed in mocap: by default, the drone must rise more than 0.15 m
+above its configured starting height within 8 seconds of the first control update.
+Controller initialization is excluded from that timeout. `--takeoff-height` and
+`--takeoff-timeout` adjust the detection threshold and waiting time; they do not increase
+thrust or command a separate takeoff manoeuvre.
+
+If lift-off is not confirmed, the runner stops and disconnects, saves diagnostics and
+ends the entire session with an error before changing speed or trying another controller. A frozen
+pose or another fault can stop the attempt before the takeoff timeout. Even if the
+solver reports success, the flight is not accepted without observed lift-off. Diagnose
+the startup problem before launching a new session.
+
+The report includes the maximum measured height gain, whether/when takeoff was detected,
+the failure stage (`setup`, `takeoff`, `race` or `cleanup`) and `takeoff_diagnostics` for
+attempts with no confirmed lift-off. Diagnostics include the last transmitted action,
+vertical position/velocity/acceleration command ranges (or collective thrust for attitude
+control), and the last solver status. The `.npz` samples also record solver status per
+transmitted action. These are commands and optimizer diagnostics; they do not verify
+firmware arming or measure actual motor thrust.
+
+Check battery, props, radio/arming state, mocap and the full-state command response.
+MPCC++ sends measured position/velocity plus acceleration feedforward, so an unchanged
+position setpoint alone does not establish that it requested no upward motion; inspect
+the acceleration command too. The evaluator does not automatically boost thrust or
+switch to a different takeoff controller after a failed attempt.
+
 ## Automatic adjustment
 
 The search starts at 50% of nominal speed, within a default 25–100% range. Two consecutive
-clean track completions validate that speed. The next candidate increases by 0.1. A failure
-before any speed has been validated decreases the candidate by 0.1; failure at the minimum
-ends evaluation for that controller. A failure after a validated speed ends its search and
-retains the highest validated speed. A finite `--trials` budget limits flights per controller.
+clean track completions validate that speed. The next candidate increases by 0.1. For
+flights that achieved takeoff, a failure before any speed has been validated decreases
+the candidate by 0.1; failure at the minimum ends evaluation for that controller. A failure
+after a validated speed ends its search and retains the highest validated speed. A finite
+`--trials` budget limits flights per controller.
 Setup errors, controller exceptions and cleanup failures stop the whole session.
+Attempts without confirmed takeoff also stop the session and never update the speed search.
 
 Use `--initial-speed`, `--min-speed`, `--max-speed`, `--speed-step` and `--repeats` to change
 the search. No candidate exceeds nominal speed. The search adjusts speed between flights;
@@ -71,9 +101,10 @@ Existing output directories are rejected. It contains:
 - `report.json`: checkpointed per-flight status, automatic and operator-confirmed success,
   gate progress/times, wall-clock flight time, controller initialization time, compute
   latency p99, deadline misses and available solver/fallback counters. Per-controller
-  summaries include success rate, mean successful flight time and validated speed.
+  summaries include success rate, mean successful flight time, takeoff-failure count and
+  validated speed. Trials record takeoff detection, height gain and startup diagnostics.
 - `<controller>-<trial>.npz`: sampled elapsed times, positions, quaternions, velocities,
-  actions and compute times. Load with `numpy.load(path)`.
+  actions, compute times and solver statuses. Load with `numpy.load(path)`.
 - `<controller>-validated.toml`: full deployable config for the highest validated speed.
   No such file is produced if no candidate passed repeated clean flights.
 

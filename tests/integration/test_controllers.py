@@ -12,6 +12,45 @@ from lsy_drone_racing.utils import load_config, load_controller
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("seed", [0, 7, 11, 19])
+def test_state_controller_level2(seed: int):
+    """Complete randomized races, including difficult gate approaches and tight exits."""
+    config = load_config(Path(__file__).parents[2] / "config/level2.toml")
+    config.sim.render = False
+    controller_cls = load_controller(
+        Path(__file__).parents[2] / "lsy_drone_racing/control/state_controller.py"
+    )
+    env = JaxToNumpy(
+        gymnasium.make(
+            config.env.id,
+            freq=config.env.freq,
+            sim_config=config.sim,
+            sensor_range=config.env.sensor_range,
+            control_mode=config.env.control_mode,
+            track=config.env.track,
+            disturbances=config.env.disturbances,
+            randomizations=config.env.randomizations,
+            seed=seed,
+        )
+    )
+    try:
+        obs, info = env.reset(seed=seed)
+        controller = controller_cls(obs, info, config)
+        steps = 0
+        while True:
+            action = controller.compute_control(obs, info)
+            obs, reward, terminated, truncated, info = env.step(action)
+            controller.step_callback(action, obs, reward, terminated, truncated, info)
+            steps += 1
+            if terminated or truncated:
+                break
+        assert int(obs["n_gates_passed"]) == len(obs["gate_sequence"])
+        assert steps / config.env.freq < 15.0
+    finally:
+        env.close()
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("controller_file", ["state_controller.py"])
 def test_controllers(controller_file: str):
     config = load_config(Path(__file__).parents[2] / "config/level0.toml")
