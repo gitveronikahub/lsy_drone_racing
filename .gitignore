@@ -41,7 +41,6 @@ acados/
 /properdocs.yml
 
 #datafiles
-/data/*
 
 #testfiles for evaluation of test methods 
 /tests/unit/test_hardware_evaluation.py
