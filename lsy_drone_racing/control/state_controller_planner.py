@@ -211,12 +211,12 @@ class LocalTrackPlanner:
     def clear_pole_escape(
         self, starts: NDArray, ends: NDArray, *, require_exit: bool = True
     ) -> NDArray:
-        """Allow only outward recovery from an observed pole's conservative buffer.
+        """Allow outward recovery from any pole's conservative buffer.
 
-        The exceptional segment must retain 15 cm centre clearance (a 12 cm
-        drone sphere, 1.5 cm pole radius, and 1.5 cm reserve). Its distance to
+        The exceptional segment must retain 10.5 cm centre clearance (leaving
+        2.5 cm clearance beyond physical contact at 8 cm). Its distance to
         every encroached pole must be nondecreasing along the entire segment.
-        Unknown poles, boxes, bounds and unscheduled openings remain checked.
+        Boxes, bounds and unscheduled openings remain checked.
         Normal planning and tracking keep their original 19/25 cm pole radii.
         """
         starts, ends = np.atleast_2d(starts), np.atleast_2d(ends)
@@ -225,37 +225,22 @@ class LocalTrackPlanner:
         final = np.linalg.norm(ends[:, None, :2] - self.obstacles[None, :, :2], axis=2)
         inside = initial <= self.pole_radii
         outward = np.sum(radial * (ends - starts)[:, None, :2], axis=2) >= -1e-12
-        permitted = self.obstacles_visited & (initial >= 0.15) & outward
+        permitted = (initial >= 0.105) & outward
         if require_exit:
             permitted &= final > self.pole_radii
         clear = np.all(~inside | permitted, axis=1)
-        radii = np.where(inside & permitted, 0.15 - 1e-10, self.pole_radii)
+        radii = np.where(inside & permitted, 0.105 - 1e-10, self.pole_radii)
         clear &= self.clear_spherical_segments(starts, ends, pole_radii=radii)
         if self.avoid_unscheduled_openings:
             clear &= self._clear_opening_intersections(starts, ends)
         return clear
-
-    def _recovery_handover_allowed(
-        self, start: NDArray, end: NDArray, velocity: NDArray | None
-    ) -> bool:
-        """Avoid unnecessary sharp detours while retaining urgent close-pole escapes."""
-        if velocity is None or np.linalg.norm(velocity) <= 0.4:
-            return True
-        delta = end - start
-        if np.dot(delta, velocity) >= 0.866 * np.linalg.norm(delta) * np.linalg.norm(velocity):
-            return True
-        # In the inner half of the recovery buffer, clearance takes priority
-        # over a smooth handover. Outer-buffer grazes can use bounded braking
-        # instead of being forced into a new >30 degree reference direction.
-        distance = np.linalg.norm(self.obstacles[:, :2] - start[:2], axis=1)
-        return bool(np.any(distance < 0.5 * (self.pole_radii + 0.15)))
 
     def pole_escape(self, start: NDArray, velocity: NDArray | None = None) -> NDArray | None:
         """Find a short, fully checked outward first edge, or report no recovery."""
         radial = start[:2] - self.obstacles[:, :2]
         distance = np.linalg.norm(radial, axis=1)
         inside = distance <= self.pole_radii
-        if not inside.any() or np.any(inside & (~self.obstacles_visited | (distance < 0.15))):
+        if not inside.any() or np.any(inside & (distance < 0.105)):
             return None
         candidates = []
         for pole in np.flatnonzero(inside):
@@ -268,8 +253,7 @@ class LocalTrackPlanner:
         candidates.sort(key=lambda point: np.linalg.norm(point - start))
         for endpoint in candidates:
             if (
-                self._recovery_handover_allowed(start, endpoint, velocity)
-                and self.clear_segments(endpoint, endpoint)[0]
+                self.clear_segments(endpoint, endpoint)[0]
                 and self.clear_pole_escape(start, endpoint)[0]
             ):
                 return endpoint
@@ -315,7 +299,6 @@ class LocalTrackPlanner:
             )
             if (
                 inside_pole
-                and self._recovery_handover_allowed(start, end, velocity)
                 and self.clear_segments(end, end)[0]
                 and self.clear_pole_escape(start, end)[0]
             ):
@@ -391,36 +374,168 @@ class LocalTrackPlanner:
             del self._connector_cache[next(iter(self._connector_cache))]
         return result
 
-    def gate_path(
-        self, start: NDArray, gate_id: int, direction: int
-    ) -> tuple[NDArray | None, float]:
-        """Connect to a gate approach, then cross its opening in the requested direction."""
-        gate = self.gates[gate_id]
-        normal = self.rotations[gate_id, :, 0] * direction
-        endpoints = []
+    def _cone_points(
+        self,
+        gate: NDArray,
+        normal: NDArray,
+        lateral_y: NDArray,
+        lateral_z: NDArray,
+        sign: int,
+        gate_id: int,
+        base_radius: float = 0.14,
+    ) -> list[NDArray]:
+        """Build a 9-point cone (center + 8 ring points) with clear straight lines to ``gate``."""
 
-        def crossing_clear(start: NDArray, end: NDArray) -> bool:
+        def crossing_clear(p0: NDArray, p1: NDArray) -> bool:
             if self.avoid_unscheduled_openings:
-                return bool(self.clear_connections(start, end, allowed_gate=gate_id)[0])
-            return bool(self.clear_segments(start, end)[0])
+                return bool(self.clear_connections(p0, p1, allowed_gate=gate_id)[0])
+            return bool(self.clear_segments(p0, p1)[0])
 
-        for sign in (-1, 1):
-            point = None
-            for distance in (0.35, 0.28, 0.22, 0.16, 0.12, 0.08, 0.05):
-                candidate = gate + normal * sign * distance
-                if crossing_clear(gate, candidate):
-                    point = candidate
-                    break
-            if point is None:
-                return None, 0.0
-            endpoints.append(point)
-        entry, exit_ = endpoints
-        connector = self._connector(np.asarray(start), entry)
-        if connector is None or not crossing_clear(entry, exit_):
+        center_pt = None
+        chosen_dist = 0.0
+        for distance in (0.35, 0.28, 0.22, 0.16, 0.12, 0.08, 0.05):
+            candidate = gate + normal * sign * distance
+            if crossing_clear(gate, candidate):
+                center_pt = candidate
+                chosen_dist = distance
+                break
+        if center_pt is None:
+            return []
+
+        radius = base_radius * (chosen_dist / 0.35)
+        cone = [center_pt]
+        for angle in np.arange(8) * np.pi / 4:
+            offset = radius * (np.cos(angle) * lateral_y + np.sin(angle) * lateral_z)
+            candidate = center_pt + offset
+            if crossing_clear(gate, candidate):
+                cone.append(candidate)
+        return cone
+
+    def gate_path(
+        self,
+        start: NDArray,
+        gate_id: int,
+        direction: int,
+        next_target: NDArray | None = None,
+    ) -> tuple[NDArray | None, float]:
+        """Connect to an entry cone, pass through the gate center, and exit via an exit cone."""
+        start = np.asarray(start, dtype=float)
+        gate = self.gates[gate_id]
+        rot = self.rotations[gate_id]
+        normal = rot[:, 0] * direction
+        lateral_y, lateral_z = rot[:, 1], rot[:, 2]
+
+        entry_cone = self._cone_points(gate, normal, lateral_y, lateral_z, -1, gate_id)
+        exit_cone = self._cone_points(gate, normal, lateral_y, lateral_z, 1, gate_id)
+        if not entry_cone or not exit_cone:
             return None, 0.0
-        points = np.vstack((connector, exit_))
+
+        if not self.clear_segments(start, start)[0]:
+            velocity = None
+            if self._recovery_state is not None:
+                recovery_start, recovery_velocity = self._recovery_state
+                if np.linalg.norm(start - recovery_start) < 1e-7:
+                    velocity = recovery_velocity
+            escape = self.pole_escape(start, velocity)
+            if escape is not None:
+                continuation, exit_offset = self.gate_path(
+                    escape, gate_id, direction, next_target=next_target
+                )
+                if continuation is not None:
+                    return np.vstack((start, continuation)), exit_offset
+
+        check = self.clear_connections if self.avoid_unscheduled_openings else self.clear_segments
+        recovery = (
+            self.avoid_unscheduled_openings
+            and not self.clear_segments(start, start)[0]
+            and self.clear_recovery_connections(start, start)[0]
+        )
+        if not self.clear_segments(start, start)[0] and not recovery:
+            return None, 0.0
+
+        height = np.clip((start[2] + gate[2]) / 2, 0.35, self.upper[2] - 0.1)
+        detours = []
+        for pole, radius in zip(self.obstacles, self.pole_radii, strict=True):
+            for angle in np.arange(8) * np.pi / 4:
+                xy = pole[:2] + (radius + 0.05) * np.array([np.cos(angle), np.sin(angle)])
+                detours.append(np.r_[xy, height])
+        for g_pos, g_rot in zip(self.gates, self.rotations, strict=True):
+            for x in (-0.25, 0.25):
+                for y, z in ((-0.52, 0), (0.52, 0), (0, 0.52), (0, -0.52)):
+                    detours.append(g_pos + g_rot @ np.array([x, y, z]))
+            # Tight exits may need a sideways turn just beyond the frame to avoid a pole.
+            for x in (-0.15, 0.15):
+                for y in (-0.15, 0.15):
+                    detours.append(g_pos + g_rot @ np.array([x, y, 0.0]))
+
+        if detours:
+            detours_arr = np.asarray(detours)
+            detours_arr = detours_arr[self.clear_segments(detours_arr, detours_arr)]
+        else:
+            detours_arr = np.empty((0, 3))
+
+        n_det = len(detours_arr)
+        n_ent = len(entry_cone)
+        gate_idx = 1 + n_det + n_ent
+        nodes = (
+            np.vstack(([start], detours_arr, entry_cone, [gate]))
+            if n_det
+            else np.vstack(([start], entry_cone, [gate]))
+        )
+
+        first, second = np.triu_indices(gate_idx, 1)
+        entry_start = 1 + n_det
+        not_intra_entry = ~((first >= entry_start) & (second >= entry_start))
+        first, second = first[not_intra_entry], second[not_intra_entry]
+
+        valid = check(nodes[first], nodes[second])
+        if recovery:
+            initial = first == 0
+            valid[initial] = self.clear_recovery_connections(
+                nodes[first[initial]], nodes[second[initial]]
+            )
+
+        graph = np.full((len(nodes), len(nodes)), np.inf)
+        graph[first[valid], second[valid]] = np.linalg.norm(
+            nodes[first[valid]] - nodes[second[valid]], axis=-1
+        )
+        for i in range(n_ent):
+            idx = entry_start + i
+            graph[idx, gate_idx] = np.linalg.norm(gate - nodes[idx])
+        graph = np.minimum(graph, graph.T)
+
+        distance, previous = shortest_path(
+            graph, directed=False, indices=0, return_predecessors=True
+        )
+        if not np.isfinite(distance[gate_idx]):
+            return None, 0.0
+
+        route = [gate_idx]
+        while route[-1] != 0:
+            route.append(int(previous[route[-1]]))
+        approach = nodes[route[::-1]]
+
+        in_vec = gate - approach[-2]
+        in_dir = in_vec / max(np.linalg.norm(in_vec), 1e-9)
+        if next_target is None:
+            best_exit = exit_cone[0]
+        else:
+            next_target = np.asarray(next_target, dtype=float)
+            best_exit = exit_cone[0]
+            best_score = np.inf
+            for candidate in exit_cone:
+                out_vec = candidate - gate
+                out_len = np.linalg.norm(out_vec)
+                out_dir = out_vec / max(out_len, 1e-9)
+                kink_penalty = 0.45 * (1.0 - float(np.dot(in_dir, out_dir)))
+                score = out_len + kink_penalty + float(np.linalg.norm(next_target - candidate))
+                if score < best_score:
+                    best_score = score
+                    best_exit = candidate
+
+        points = np.vstack((approach, best_exit))
         keep = np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=-1) > 0.01]
-        return points[keep], float(np.dot(exit_ - gate, normal))
+        return points[keep], float(np.dot(best_exit - gate, normal))
 
     def separating_planes(
         self,
