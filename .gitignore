@@ -27,5 +27,3 @@ ros_ws/build
 ros_ws/install
 ros_ws/log
 acados/
-# Buffered flight telemetry
-/flight_logs/
