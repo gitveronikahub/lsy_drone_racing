@@ -38,7 +38,7 @@ SUPPORTED = {
 
 @dataclass
 class Limits:
-    """Finite trial limits, in seconds, metres and degrees."""
+    """Finite trial limits and start checks, in seconds, metres and degrees."""
 
     timeout: float = 60.0
     no_progress: float = 15.0
@@ -50,6 +50,7 @@ class Limits:
     start_tolerance: float = 0.10
     start_speed: float = 0.10
     start_tilt: float = 15.0
+    check_start_position: bool = True
 
 
 @dataclass
@@ -136,11 +137,11 @@ def observation_fault(obs: dict, low: np.ndarray, high: np.ndarray, max_tilt: fl
 def start_fault(
     obs: dict, home: np.ndarray, low: np.ndarray, high: np.ndarray, limits: Limits
 ) -> str | None:
-    """Check all three start coordinates, upright attitude and near-zero velocity."""
+    """Check optional start coordinates, upright attitude and near-zero velocity."""
     fault = observation_fault(obs, low, high, limits.start_tilt)
     if fault:
         return fault
-    if np.linalg.norm(obs["pos"] - home) > limits.start_tolerance:
+    if limits.check_start_position and np.linalg.norm(obs["pos"] - home) > limits.start_tolerance:
         return "not_at_start"
     if np.linalg.norm(obs["vel"]) > limits.start_speed:
         return "not_stationary"
@@ -245,6 +246,9 @@ def run_trial(
         if fault:
             record["error"] = f"Start check after reset: {fault}"
             return record, samples
+        if not limits.check_start_position:
+            # Level 3's nominal origin is a placeholder, so measure takeoff from the real start.
+            home = np.array(obs["pos"], dtype=float, copy=True)
         initialized = time.perf_counter()
         controller = controller_cls(obs, info, config)
         record["initialization_s"] = time.perf_counter() - initialized
@@ -390,9 +394,14 @@ def confirm_start(env: Any, home: np.ndarray, config: Any, limits: Limits) -> bo
     """Wait disarmed until the operator explicitly confirms a valid measured start pose."""
     low = np.asarray(config.env.track.safety_limits.pos_limit_low)
     high = np.asarray(config.env.track.safety_limits.pos_limit_high)
+    placement = (
+        f"at {home.tolist()}"
+        if limits.check_start_position
+        else "at the physical start (Level 3 position check disabled)"
+    )
     while True:
         answer = input(
-            f"Inspect drone/props/battery; place upright at {home.tolist()}. "
+            f"Inspect drone/props/battery; place upright {placement}. "
             "Clear the track. Type READY to arm and fly, or q to quit: "
         ).strip()
         if answer.lower() == "q":
@@ -524,6 +533,7 @@ def main() -> None:
         no_progress=args.no_progress,
         takeoff_timeout=args.takeoff_timeout,
         takeoff_height=args.takeoff_height,
+        check_start_position=config_path.name != "level3.toml",
     )
     home = np.asarray(base.env.track.drones[0]["pos"], dtype=float)
     if home[2] + limits.takeoff_height >= base.env.track.safety_limits.pos_limit_high[2]:
@@ -538,8 +548,8 @@ def main() -> None:
             controller_cls = load_controller(path)
             for trial in range(1, args.trials + 1):
                 config = scaled_config(base, path, tuner.candidate)
-                # Keep environment's existing checks enabled even when disabled in the source.
-                config.deploy.check_drone_start_pos = True
+                # Level 3 uses a placeholder nominal start; retain the other environment checks.
+                config.deploy.check_drone_start_pos = limits.check_start_position
                 config.deploy.check_race_track = True
                 print(f"\n{path.name}: flight {trial}, speed scale {tuner.candidate:.2f}")
                 env = gymnasium.make(
@@ -587,7 +597,7 @@ def main() -> None:
                 tuner.update(record["success"])
                 if tuner.best is not None:
                     accepted = scaled_config(base, path, tuner.best)
-                    accepted.deploy.check_drone_start_pos = True
+                    accepted.deploy.check_drone_start_pos = limits.check_start_position
                     accepted.deploy.check_race_track = True
                     with (args.output / f"{path.stem}-validated.toml").open("w") as handle:
                         toml.dump(accepted.to_dict(), handle)

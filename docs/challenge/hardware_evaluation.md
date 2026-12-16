@@ -31,7 +31,10 @@ reference: the example's duration is `22.5 / speed_scale` seconds.
 Before **every** flight, inspect the drone, props and battery, place it upright at the
 configured start, clear the track, and type `READY`. The runner checks the measured 3D
 start position, upright attitude and near-zero velocity for one second before reset arms
-the drone. It checks again after reset. Track and environment start checks remain enabled.
+the drone. It checks again after reset. For `level3.toml`, the runner skips the nominal
+start-position comparison in both its own checks and the environment reset, since the
+configured origin is a placeholder. Bounds, attitude, stillness and track checks remain
+enabled. Takeoff height is measured relative to the actual position returned by reset.
 An invalid start keeps the radio disarmed and asks for manual readjustment. `q` exits.
 
 Failed flights stop and disconnect without commanding an automatic return flight. After a

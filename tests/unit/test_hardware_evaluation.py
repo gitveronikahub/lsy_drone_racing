@@ -190,6 +190,68 @@ class HardwareEvaluationTests(unittest.TestCase):
         self.assertEqual(record["takeoff_time_s"], 2.0)
         self.assertAlmostEqual(record["max_height_gain_m"], 0.25)
 
+    def test_unchecked_position_uses_measured_start_for_takeoff(self):
+        start = observation(0.3)
+        start["pos"][:2] = [-1.5, 0.75]
+        halfway, finish = observation(0.4, 1), observation(0.7, 2)
+        for obs in (halfway, finish):
+            obs["pos"][:2] = start["pos"][:2]
+        env = FakeEnv([halfway, finish], [])
+        env.current = start
+        env.reset = Mock(return_value=(start, {}))
+        result, samples, _ = self.run_flight(
+            [], env=env, limits=hardware.Limits(check_start_position=False)
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(len(samples["action"]), 2)
+        self.assertAlmostEqual(result["max_height_gain_m"], 0.4)
+
+    def test_main_skips_position_checks_only_for_level3(self):
+        import gymnasium
+
+        for filename, check_position in (("level2.toml", True), ("level3.toml", False)):
+            with self.subTest(config=filename), tempfile.TemporaryDirectory() as root:
+                cfg = config()
+                cfg.env.track.drones = [{"pos": [0.0, 0.0, 0.0]}]
+                cfg.env.randomizations = {}
+                cfg.env.sensor_range = 0.7
+                cfg.sim.dynamics = "first_principles"
+                ros = SimpleNamespace(init=Mock(), ok=Mock(return_value=True), shutdown=Mock())
+                result = {
+                    "status": "interrupted",
+                    "success": False,
+                    "takeoff_detected": False,
+                    "phase": "setup",
+                }
+                with (
+                    patch.dict(sys.modules, {"rclpy": ros}),
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            str(SCRIPT),
+                            "--config",
+                            filename,
+                            "--fly",
+                            "--output",
+                            str(Path(root) / "run"),
+                        ],
+                    ),
+                    patch("lsy_drone_racing.utils.load_controller", return_value=FakeController),
+                    patch("lsy_drone_racing.utils.load_config", return_value=cfg),
+                    patch.object(gymnasium, "make", return_value=FakeEnv([], [])),
+                    patch.object(hardware, "confirm_start", return_value=True) as confirm,
+                    patch.object(hardware, "run_trial", return_value=(result, {})) as run,
+                    patch("builtins.print"),
+                ):
+                    hardware.main()
+                trial_config = run.call_args.args[2]
+                self.assertEqual(trial_config.deploy.check_drone_start_pos, check_position)
+                self.assertEqual(confirm.call_args.args[3].check_start_position, check_position)
+                self.assertEqual(run.call_args.args[4].check_start_position, check_position)
+                self.assertTrue(trial_config.deploy.check_race_track)
+                self.assertEqual(trial_config.env.track.drones[0]["pos"], [0.0, 0.0, 0.0])
+
     def test_main_saves_no_takeoff_and_never_rearms_or_tunes(self):
         import gymnasium
 
@@ -345,6 +407,21 @@ class HardwareEvaluationTests(unittest.TestCase):
         ):
             self.assertFalse(hardware.confirm_start(env, np.zeros(3), config(), hardware.Limits()))
         self.assertNotIn("arm", env.events)
+
+    def test_skipping_position_retains_other_start_checks(self):
+        low, high, home = np.full(3, -2), np.full(3, 2), np.zeros(3)
+        limits = hardware.Limits(check_start_position=False)
+        obs = observation(0.3)
+        obs["pos"][:2] = [-1.5, 0.75]
+        self.assertIsNone(hardware.start_fault(obs, home, low, high, limits))
+        obs["vel"][0] = 0.2
+        self.assertEqual(hardware.start_fault(obs, home, low, high, limits), "not_stationary")
+        obs["vel"][:] = 0
+        obs["quat"] = np.array([1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(hardware.start_fault(obs, home, low, high, limits), "excessive_tilt")
+        obs["quat"] = np.array([0.0, 0.0, 0.0, 1.0])
+        obs["pos"][0] = 3.0
+        self.assertEqual(hardware.start_fault(obs, home, low, high, limits), "out_of_bounds")
 
     def test_tuner_requires_repeats_and_retains_proven_speed(self):
         tuner = hardware.SpeedTuner()
