@@ -133,12 +133,116 @@ class HardwareEvaluationTests(unittest.TestCase):
         self.assertEqual(len(samples["action"]), 2)
         self.assertTrue(env.allow_return)
         self.assertEqual(env.events[-2:], ["stop_radio", "close_controller"])
+        self.assertTrue(result["takeoff_detected"])
+        self.assertIsNotNone(result["takeoff_time_s"])
+        self.assertAlmostEqual(result["max_height_gain_m"], 0.4)
+        self.assertIsNone(result["failure_stage"])
+
+    def test_no_liftoff_records_commands_and_stops_without_speed_tuning(self):
+        controller = FakeController(None, None, None)
+        controller.last_solver_status = "success"
+        limits = hardware.Limits(takeoff_timeout=0.03)
+        result, samples, env = self.run_flight([observation()] * 100, controller, limits)
+        self.assertEqual(result["status"], "takeoff_timeout")
+        self.assertEqual(result["failure_stage"], "takeoff")
+        self.assertFalse(result["takeoff_detected"])
+        self.assertIsNone(result["takeoff_time_s"])
+        self.assertEqual(result["max_height_gain_m"], 0)
+        self.assertFalse(env.allow_return)
+        diagnostics = result["takeoff_diagnostics"]
+        self.assertEqual(diagnostics["transmitted_control_steps"], len(samples["action"]))
+        self.assertGreater(diagnostics["transmitted_control_steps"], 0)
+        self.assertAlmostEqual(diagnostics["commanded_position_z_m_range"][0], 0.4)
+        self.assertEqual(diagnostics["commanded_acceleration_z_m_s2_range"], [0, 0])
+        self.assertEqual(diagnostics["last_solver_status"], "success")
+        self.assertTrue(all(status == "success" for status in samples["solver_status"]))
+        self.assertIn("no speed adjustment or retry", hardware.session_stop_reason(result))
+
+    def test_frozen_ground_pose_also_ends_session_before_tuning(self):
+        result, _, _ = self.run_flight(
+            [observation()] * 100, limits=hardware.Limits(frozen_pose=0.02)
+        )
+        self.assertEqual(result["status"], "frozen_pose")
+        self.assertFalse(result["takeoff_detected"])
+        self.assertIsNotNone(hardware.session_stop_reason(result))
+
+    def test_ground_gate_count_cannot_fake_successful_takeoff(self):
+        result, _, env = self.run_flight(
+            [observation(progress=2)] * 100, limits=hardware.Limits(takeoff_timeout=0.02)
+        )
+        self.assertFalse(result["success"])
+        self.assertFalse(result["takeoff_detected"])
+        self.assertFalse(env.allow_return)
+
+    def test_takeoff_uses_configured_height_relative_to_start(self):
+        record = {
+            "max_height_gain_m": 0.0,
+            "takeoff_detected": False,
+            "takeoff_time_s": None,
+            "phase": "takeoff",
+        }
+        home = np.array([0, 0, 0.3])
+        limits = hardware.Limits(takeoff_height=0.2)
+        hardware.update_takeoff(record, observation(0.45), home, 1.0, limits)
+        self.assertFalse(record["takeoff_detected"])
+        hardware.update_takeoff(record, observation(0.55), home, 2.0, limits)
+        self.assertTrue(record["takeoff_detected"])
+        self.assertEqual(record["takeoff_time_s"], 2.0)
+        self.assertAlmostEqual(record["max_height_gain_m"], 0.25)
+
+    def test_main_saves_no_takeoff_and_never_rearms_or_tunes(self):
+        import gymnasium
+
+        env = FakeEnv([observation()] * 100, [])
+        cfg = config()
+        cfg.env.track.drones = [{"pos": [0.0, 0.0, 0.0]}]
+        cfg.env.randomizations = {}
+        cfg.env.sensor_range = 0.7
+        cfg.sim.dynamics = "first_principles"
+        ros = SimpleNamespace(init=Mock(), ok=Mock(return_value=True), shutdown=Mock())
+        ticks = iter(np.arange(0, 200, 0.001))
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "run"
+            with (
+                patch.dict(sys.modules, {"rclpy": ros}),
+                patch.object(
+                    sys,
+                    "argv",
+                    [str(SCRIPT), "--fly", "--output", str(output), "--takeoff-timeout", "0.03"],
+                ),
+                patch("lsy_drone_racing.utils.load_controller", return_value=FakeController),
+                patch("lsy_drone_racing.utils.load_config", return_value=cfg),
+                patch.object(gymnasium, "make", return_value=env) as make,
+                patch.object(hardware, "confirm_start", return_value=True),
+                patch.object(hardware.SpeedTuner, "update") as tune,
+                patch.object(hardware.time, "perf_counter", side_effect=lambda: next(ticks)),
+                patch.object(hardware.time, "sleep"),
+                patch("builtins.input") as operator_input,
+                patch("builtins.print"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Takeoff was not confirmed"):
+                    hardware.main()
+            make.assert_called_once()
+            tune.assert_not_called()
+            operator_input.assert_not_called()
+            ros.shutdown.assert_called_once()
+            report = json.loads((output / "report.json").read_text())
+            self.assertEqual(len(report["trials"]), 1)
+            self.assertEqual(report["trials"][0]["status"], "takeoff_timeout")
+            summary = report["summary"]["mpcc++.py"]
+            self.assertEqual(summary["takeoff_failures"], 1)
+            self.assertIsNone(summary["validated_speed_scale"])
+            self.assertFalse(list(output.glob("*-validated.toml")))
+            with np.load(output / "mpcc++-001.npz", allow_pickle=False) as samples:
+                self.assertGreater(len(samples["solver_status"]), 0)
 
     def test_ground_contact_never_attempts_return(self):
         result, _, env = self.run_flight([observation(0.4, 1), observation(0.01, 1)])
         self.assertEqual(result["status"], "ground_contact")
         self.assertFalse(result["success"])
         self.assertFalse(env.allow_return)
+        self.assertEqual(result["failure_stage"], "race")
+        self.assertIsNone(hardware.session_stop_reason(result))
 
     def test_last_gate_does_not_override_crash(self):
         crashed = observation(0.4, 2)

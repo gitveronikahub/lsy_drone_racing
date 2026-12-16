@@ -1,3 +1,4 @@
+.gitignore
 .vscode/
 **.egg-info/
 **/__pycache__/
@@ -27,3 +28,22 @@ ros_ws/build
 ros_ws/install
 ros_ws/log
 acados/
+
+# Local MPC benchmarks, tests, and documentation (temporary)
+/data/mpc/joint_gates_2026_11_05/
+/data/mpc/acados_2026_11_04/
+/data/mpc/gate_curves_2026_11_04/
+/scripts/benchmark_controller.py
+/tests/unit/control/
+/tests/integration/test_controllers.py
+/tests/integration/test_state_controller_turnarounds.py
+/docs/control/state_controller.md
+/properdocs.yml
+
+#datafiles
+/data/*
+
+#testfiles for evaluation of test methods 
+/tests/unit/test_hardware_evaluation.py
+/tests/unit/test_state_controller_realtime.py
+
